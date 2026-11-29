@@ -1,5 +1,5 @@
-import { describe, it, expect, beforeEach } from 'vitest';
-import { validateBackup, parseBackup, restoreSummary, retireSharePages } from '../src/lib/backup.js';
+import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { validateBackup, parseBackup, restoreSummary } from '../src/lib/backup.js';
 import { store, DEFAULT_SETTINGS } from '../src/lib/store.js';
 import { reminderNote } from '../src/lib/reminders.js';
 import { copyItems } from '../src/lib/doc.js';
@@ -8,7 +8,12 @@ import { copyItems } from '../src/lib/doc.js';
    importAll/exportAll pair can be exercised end to end. */
 const kv = new Map();
 const files = new Map();
-globalThis.puter = {
+vi.mock('../src/lib/workspace.js', () => ({
+  projectFiles: () => fixture.fs,
+  projectSettings: () => fixture.kv,
+  projectUser: () => fixture.auth.getUser(),
+}));
+const fixture = {
   auth: { getUser: async () => ({ username: 'test' }) },
   kv: {
     get: async (k) => (kv.has(k) ? kv.get(k) : null),
@@ -389,47 +394,5 @@ describe('export → restore round trip', () => {
     await store.importAll(validateBackup(thinner).data);
     expect(files.has('invoicing-data/docs-2025.json')).toBe(false);
     expect(store.docs().map((d) => d.number)).toEqual(['EST-0001']);
-  });
-});
-
-describe('retireSharePages', () => {
-  it('counts attachment deletion failures while still removing the pages', async () => {
-    const tokens = ['abc123xyz789', 'def123xyz789'];
-    for (const token of tokens) {
-      files.set(`invoicing-data/public/${token}.html`, 'page');
-      files.set(`invoicing-data/public/${token}/a1.pdf`, 'pdf');
-    }
-    const remove = puter.fs.delete;
-    puter.fs.delete = async (path, options) => {
-      if (path === `invoicing-data/public/${tokens[0]}`) throw new Error('deletion denied');
-      return remove(path, options);
-    };
-    try {
-      expect(await retireSharePages({ docs: () => [] }, tokens)).toBe(1);
-      for (const token of tokens) expect(files.has(`invoicing-data/public/${token}.html`)).toBe(false);
-      expect(files.has(`invoicing-data/public/${tokens[1]}/a1.pdf`)).toBe(false);
-    } finally {
-      puter.fs.delete = remove;
-    }
-  });
-
-  it('takes a page and the files published beside it offline', async () => {
-    // Un-sharing removes both; a restore has to do the same, or an
-    // attachment stays downloadable at a URL somebody kept.
-    const token = 'abc123xyz789';
-    files.set(`invoicing-data/public/${token}.html`, '<html></html>');
-    files.set(`invoicing-data/public/${token}/a1-timesheet.pdf`, 'pdf');
-    files.set('invoicing-data/public/index.html', '<html></html>');
-
-    const failed = await retireSharePages(store, [token]);
-    expect(failed).toBe(0);
-    expect(files.has(`invoicing-data/public/${token}.html`)).toBe(false);
-    expect(files.has(`invoicing-data/public/${token}/a1-timesheet.pdf`)).toBe(false);
-    // The site's own index is not a share page.
-    expect(files.has('invoicing-data/public/index.html')).toBe(true);
-  });
-
-  it('ignores anything that is not a token', async () => {
-    expect(await retireSharePages(store, ['../../etc/passwd', ''])).toBe(0);
   });
 });

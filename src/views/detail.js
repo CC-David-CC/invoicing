@@ -11,14 +11,11 @@ import { uid, fileSize } from '../lib/util.js';
 import { docStatus, isWrittenOff, dueDateFor } from '../lib/doc.js';
 import { docTotals, fmtMoney, isRefund, refundableTotal, fxRateFor, inBase } from '../lib/money.js';
 import { todayISO, fmtDate, freqLabel, isISODate, MIN_DATE, MAX_DATE } from '../lib/dates.js';
-import { docPayLink } from '../lib/paylink.js';
 import { lateFeePolicy, lateFeeAmount, lateFeeItemName, balanceWithLateFee } from '../lib/latefee.js';
 import { overdueAmount } from '../lib/aging.js';
 import {
   REMINDER_STAGES, reminderStage, reminderValues, reminderNote, reminders, daysLate, dayCount,
 } from '../lib/reminders.js';
-import { publishDoc, unpublishDoc, republishIfShared, shareUrl } from '../lib/share.js';
-import { openCompose } from '../ui/compose.js';
 import { savePdf } from '../ui/pdf-action.js';
 import { openReceiptModal } from './receipts.js';
 
@@ -26,12 +23,6 @@ const PAY_METHODS = ['Bank transfer', 'Card', 'Cash', 'PayPal', 'Check', 'Other'
 
 export function detailView({ navigate, params }) {
   const root = el('div.view');
-
-  // Always the open balance: docPayLink() returns null for a settled invoice
-  // (a client following a live link would pay twice) and for a void one (the
-  // balance never reached zero, but the money is no longer owed). Quotes
-  // carry no payments, so their balance equals their total.
-  const currentPayLink = (doc) => docPayLink(store.settings, doc);
 
   /**
    * Run one store action and report a failure rather than throwing into a
@@ -89,7 +80,6 @@ export function detailView({ navigate, params }) {
     const client = store.client(doc.clientId);
     const t = docTotals(doc);
     const backHash = isInvoice ? '#/invoices' : '#/quotes';
-    const payLink = currentPayLink(doc);
 
     const actions = [];
     const extras = [];
@@ -168,7 +158,6 @@ export function detailView({ navigate, params }) {
     // Emailing is the natural next step for a document nobody has seen yet,
     // and stays available afterwards for a resend.
     if (status !== 'void') {
-      if (!import.meta.env?.PROD) add('Send by email', 'mail', () => emailDoc(doc), { primary: status === 'draft' });
     }
     if (status === 'draft') {
       add('Mark as sent', 'send',
@@ -176,7 +165,6 @@ export function detailView({ navigate, params }) {
     }
     if (isInvoice && ['sent', 'partial', 'overdue'].includes(status)) {
       add('Record payment', 'handCoins', () => openPaymentModal(doc), { primary: status !== 'draft' });
-      if (!import.meta.env?.PROD) add('Send reminder', 'clock', () => remindNow(doc));
     }
     // Money can still turn up on an invoice that was given up on, and
     // recording it is what makes the write-off shrink to what was really
@@ -200,26 +188,18 @@ export function detailView({ navigate, params }) {
     // A status the paper stamps — accepted, declined, and back to neither —
     // has to reach the page a client may already be holding the link to,
     // exactly as a payment or a void does.
-    const setStatusAndRepublish = (next) => act(async () => {
+    const setStatus = (next) => act(async () => {
       await store.setDocStatus(doc.id, next);
-      republishIfShared(store, doc.id)
-        .catch(() => toast('Could not refresh the shared page', { icon: 'wifiOff' }));
     });
     if (!isInvoice && ['sent', 'expired'].includes(status)) {
-      add('Accepted', 'circleCheck', () => setStatusAndRepublish('accepted'), { primary: true });
-      add('Declined', 'circleX', () => setStatusAndRepublish('declined'));
+      add('Accepted', 'circleCheck', () => setStatus('accepted'), { primary: true });
+      add('Declined', 'circleX', () => setStatus('declined'));
     }
     if (!isInvoice && status === 'accepted') {
       add('Convert to invoice', 'arrowR', () => act(async () => {
         const inv = await store.convertQuote(doc.id);
         if (inv) {
           toast(`${inv.number} created from ${doc.number}`);
-          // Converting is a status the paper reflects: an accepted estimate
-          // loses its Accepted stamp once it has become an invoice, and a
-          // client holding the link saw the stamp stay — republished like
-          // the other status changes above.
-          republishIfShared(store, doc.id)
-            .catch(() => toast('Could not refresh the shared page', { icon: 'wifiOff' }));
           // Only steer a user who is still here: a slow conversion must not
           // yank them off whatever view they moved on to (the editor's
           // save learned this in 973ee67).
@@ -228,18 +208,12 @@ export function detailView({ navigate, params }) {
       }), { primary: true });
     }
     if (!isInvoice && ['accepted', 'declined'].includes(status)) {
-      add('Reopen', 'send', () => setStatusAndRepublish('sent'));
+      add('Reopen', 'send', () => setStatus('sent'));
     }
     add('Download PDF', 'download', () => savePdf((mods) =>
-      mods.docSpec(doc, client, store.settings, { today, payLink })));
+      mods.docSpec(doc, client, store.settings, { today })));
     if (status !== 'void') add('Edit', 'pencil', () => navigate(`#/edit/${doc.id}`));
     add('Print', 'printer', () => window.print(), { secondary: true });
-    if (payLink && isInvoice && status !== 'void' && status !== 'draft') {
-      add('Copy payment link', 'link', () => copyText(payLink, 'Payment link copied'), { secondary: true });
-    }
-    if (status !== 'void' && status !== 'draft') {
-      if (!import.meta.env?.PROD) add(doc.shareToken ? 'Update share page' : 'Share online', 'share', () => shareNow(doc), { secondary: true });
-    }
     add('Duplicate', 'copy', () => act(async () => {
       const copy = await store.duplicateDoc(doc.id);
       if (copy) {
@@ -262,29 +236,16 @@ export function detailView({ navigate, params }) {
         if (!ok) return;
         await act(async () => {
           await store.setDocStatus(doc.id, 'void');
-          // A shared page must stop asking to be paid.
-          republishIfShared(store, doc.id)
-            .catch(() => toast('Could not refresh the shared page', { icon: 'wifiOff' }));
         });
       }, { secondary: true });
     }
     add('Delete', 'trash', async () => {
       const ok = await confirmDialog({
         title: `Delete ${doc.number}?`,
-        message: `It moves to the trash, with its payments and receipts, and is recoverable for ${TRASH_DAYS} days.`
-          + (doc.shareToken ? ' Its public page is taken offline now, and stays offline if you restore it.' : ''),
+        message: `It moves to the trash, with its payments and receipts, and is recoverable for ${TRASH_DAYS} days.`,
       });
       if (!ok) return;
       await act(async () => {
-        // The public page goes first; if it cannot be removed the document
-        // stays too, so the user is never left with a live page they can
-        // no longer manage. Read from the store now, not from the copy this
-        // page rendered from: a publish pressed just before could finish
-        // while the confirmation was open, and the token it recorded is on
-        // the document, not on that copy — deleting by the copy left a
-        // trashed document with a public page nothing could take down.
-        const current = store.doc(doc.id) || doc;
-        if (current.shareToken) await unpublishDoc(store, current);
         // deleteDoc removes the document from memory and emits before its
         // writes settle, which re-renders this view into a bare "no longer
         // exists" stub. Leave as soon as that state exists instead of
@@ -310,73 +271,6 @@ export function detailView({ navigate, params }) {
      * Compose the email, then leave the document in the state the user just
      * put it in: a draft they emailed has been sent. Undo is offered because
      * "did that actually open my mail client?" is a real question.
-     */
-    async function emailDoc(doc) {
-      await openCompose(doc, {
-        onSend: async () => {
-          const fresh = store.doc(doc.id);
-          if (!fresh || docStatus(fresh, todayISO()) !== 'draft') return;
-          try {
-            await store.setDocStatus(fresh.id, 'sent');
-            toast(`${fresh.number} marked as sent`, {
-              icon: 'send',
-              action: {
-                label: 'Undo',
-                onClick: () => act(() => store.setDocStatus(fresh.id, 'draft')),
-              },
-            });
-          } catch (err) {
-            console.error(err);
-            toast('Emailed, but could not mark it as sent', { icon: 'wifiOff' });
-          }
-        },
-      });
-    }
-
-    /**
-     * Chase an unpaid invoice with wording that matches how late it is, and
-     * write the nudge into the document's own history.
-     */
-    async function remindNow(doc) {
-      const stage = reminderStage(doc, today);
-      const late = daysLate(doc, today);
-      // The date the message itself will quote: on a payment schedule that is
-      // the earliest installment still open, which is also what `late` counts
-      // from — the sheet must not preview a different deadline than it sends.
-      const dueOn = dueDateFor(doc);
-      // On a payment plan only the part whose date has passed is late; say
-      // so beside the whole, as Home's attention row does, or the sheet reads
-      // as though the entire balance were overdue.
-      const { balance } = docTotals(doc);
-      const lateAmount = overdueAmount(doc, today);
-      const stillDue = late > 0 && lateAmount < balance - 0.005
-        ? `${fmtMoney(lateAmount, doc.currency)} of ${fmtMoney(balance, doc.currency)} still due`
-        : `${fmtMoney(balance, doc.currency)} still due`;
-      await openCompose(doc, {
-        templateKey: stage,
-        title: `Reminder · ${doc.number}`,
-        intro: late > 0
-          ? `${dayCount(late)} overdue · ${stillDue}. Edit anything before it goes out.`
-          : `Due ${dueOn ? fmtDate(dueOn) : 'on receipt'} · ${stillDue}. Edit anything before it goes out.`,
-        extra: reminderValues(doc, today),
-        onSend: async (how) => {
-          try {
-            await store.recordReminder(doc.id, { stage, how });
-            toast('Reminder noted on this invoice', { icon: 'clock' });
-          } catch (err) {
-            console.error(err);
-            toast('Sent, but could not save the reminder note', { icon: 'wifiOff' });
-          }
-        },
-      });
-    }
-
-    /**
-     * Append one application of the late-fee policy as a clearly labelled
-     * line item. Because it lands as a line, totals, receipts, reports, and
-     * the accounting export all keep working with no new money math. The
-     * line is tax-exempt by default (its tax treatment stays editable, like
-     * any line's).
      */
     async function addLateFee(doc) {
       const policy = lateFeePolicy(store.settings, store.client(doc.clientId));
@@ -407,19 +301,7 @@ export function detailView({ navigate, params }) {
         });
         toast(`${fmtMoney(fee, doc.currency)} late fee added to ${doc.number}`, { icon: 'hourglass' });
         // A shared page must show the new balance it asks to be paid.
-        republishIfShared(store, doc.id)
-          .catch(() => toast('Could not refresh the shared page', { icon: 'wifiOff' }));
       });
-    }
-
-    async function shareNow(doc) {
-      try {
-        const url = await publishDoc(store, doc, currentPayLink(doc));
-        await copyText(url, 'Public link copied');
-      } catch (err) {
-        console.error(err);
-        toast('Could not publish. Check your connection', { icon: 'wifiOff' });
-      }
     }
 
     /* ----- Side panel cards ----- */
@@ -489,23 +371,7 @@ export function detailView({ navigate, params }) {
         busy.on = false;
         if (added) {
           toast(`${added} file${added === 1 ? '' : 's'} attached`, { icon: 'check' });
-          // A shared page carrying the files must carry the new one too.
-          // Decided from the document as it stands now, not from the copy this
-          // page rendered from: an upload takes seconds, and the box offering
-          // the files on the public page can be ticked meanwhile. That tick
-          // republished the page with the files recorded so far, and the one
-          // that landed afterwards was left off it — the copy held here still
-          // said the files were not offered. Whether the page is shared at
-          // all is not decided here either: a first publish still in the air
-          // has no token recorded yet, so a gate on it skipped the refresh
-          // and the page went live from the copy taken before the upload,
-          // without the file. republishIfShared reads the token inside the
-          // document's own queue, behind that publish, and does nothing for
-          // a document that is not shared.
-          if (store.doc(doc.id)?.shareAttachments) {
-            republishIfShared(store, doc.id)
-              .catch(() => toast('Could not refresh the shared page', { icon: 'wifiOff' }));
-          }
+
         }
       };
 
@@ -543,30 +409,6 @@ export function detailView({ navigate, params }) {
           + `${MAX_ATTACHMENTS} per document. They stay in your own cloud.`),
         picker);
 
-      const shareBox = el('input', {
-        type: 'checkbox', checked: !!doc.shareAttachments,
-        onchange: async (e) => {
-          const on = e.target.checked;
-          try {
-            await store.setShareAttachments(doc.id, on);
-          } catch (err) {
-            console.error(err);
-            e.target.checked = !on;
-            toast('Could not save. Check your connection', { icon: 'wifiOff' });
-            return;
-          }
-          // Two writes, two answers. The choice is saved by now — the save's
-          // own repaint has already drawn this box in its new state — so a
-          // page that could not be refreshed must say that, not "could not
-          // save": one message beside a box that plainly did. Queued without
-          // asking whether the page is shared: a first publish still in the
-          // air has recorded no token yet, and the refresh decides inside
-          // the document's queue, behind it.
-          republishIfShared(store, doc.id)
-            .catch(() => toast('Could not refresh the shared page', { icon: 'wifiOff' }));
-        },
-      });
-
       side.push(el('section.card.side-card', {},
         el('div.card-head', {},
           el('h2.card-title', {}, 'Attachments'),
@@ -598,22 +440,11 @@ export function detailView({ navigate, params }) {
                   // From the document as it stands after the confirmation
                   // and the write above, like the upload path — and, like it,
                   // without asking for the token here.
-                  if (store.doc(doc.id)?.shareAttachments) {
-                    republishIfShared(store, doc.id)
-                      .catch(() => toast('Could not refresh the shared page', { icon: 'wifiOff' }));
-                  }
                 }, 'Could not remove that file. Check your connection');
               },
             }))))
           : el('p.side-note', {}, 'Nothing attached yet.'),
-        drop,
-        // Publishing copies these files to a public URL, which is not what
-        // everyone wants from a timesheet: off unless it is asked for.
-        files.length && !store.readOnly && !import.meta.env?.PROD
-          ? el('label.check-row.attach-share', {}, shareBox,
-            el('span', {}, 'Offer these on the public page',
-              el('span.field-hint', {}, ' (copies them beside the shared page while it is shared)')))
-          : null));
+        drop));
     }
 
     // The write-off, on the page and nowhere else: like the reminder history
@@ -693,27 +524,6 @@ export function detailView({ navigate, params }) {
           : null));
     }
 
-    if (doc.shareToken && store.settings.share?.subdomain) {
-      const url = shareUrl(store.settings, doc);
-      side.push(el('section.card.side-card', {},
-        el('h2.card-title', {}, 'Public link'),
-        el('p.side-note.break', {}, url),
-        el('div.side-actions', {},
-          el('button.btn.btn-ghost', { html: icon('copy', 15, 1.6), onclick: () => copyText(url, 'Public link copied') }, ' Copy'),
-          el('a.btn.btn-ghost', { href: url, target: '_blank', rel: 'noopener', html: icon('external', 15, 1.6) }, ' Open'),
-          // Taking the page down is a write to the cloud that holds it, so
-          // offline it is left out rather than offered and then refused —
-          // the same allowlist the action row above keeps. The link itself
-          // still reads and copies from the saved copy.
-          !store.readOnly && el('button.btn.btn-ghost', {
-            html: icon('circleX', 15, 1.6),
-            onclick: () => act(async () => {
-              await unpublishDoc(store, doc);
-              toast('No longer shared');
-            }),
-          }, ' Stop sharing'))));
-    }
-
     const links = [];
     if (doc.quoteId && store.doc(doc.quoteId)) {
       const q = store.doc(doc.quoteId);
@@ -753,7 +563,7 @@ export function detailView({ navigate, params }) {
     }
 
     /* ----- Paper ----- */
-    const paper = el('div.paper', { html: paperHTML(doc, client, store.settings, { payLink, today }) });
+    const paper = el('div.paper', { html: paperHTML(doc, client, store.settings, { today }) });
 
     root.append(
       el('div.page-head', {},
@@ -786,7 +596,7 @@ export function detailView({ navigate, params }) {
   /**
    * Hand one attachment back to the user. The file lives in their cloud, so
    * it is read into a blob here and offered as a download — the same path
-   * the PDF action takes, and the only one a Puter file can take.
+   * the PDF action takes.
    */
   async function downloadAttachment(entry, button) {
     if (button.getAttribute('aria-disabled') === 'true') return;
@@ -977,8 +787,6 @@ export function detailView({ navigate, params }) {
               ? `Paid in full. Receipt ${p.number} ready`
               : `Payment recorded. Receipt ${p.number} ready`, { icon: 'circleCheck' });
           // A shared page must reflect the new balance and pay link.
-          republishIfShared(store, doc.id)
-            .catch(() => toast('Could not refresh the shared page', { icon: 'wifiOff' }));
         } catch (err) {
           console.error(err);
           toast('Could not save. Check your connection', { icon: 'wifiOff' });

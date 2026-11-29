@@ -17,7 +17,7 @@ import { receiptsView } from '../views/receipts.js';
 import { reportsView } from '../views/reports.js';
 import { itemsView } from '../views/items.js';
 import { trashView } from '../views/trash.js';
-import { settingsView, confirmSignOut } from '../views/settings.js';
+import { settingsView } from '../views/settings.js';
 import { editorView } from '../views/editor.js';
 import { detailView } from '../views/detail.js';
 
@@ -227,7 +227,6 @@ export function mountShell(appRoot) {
   }
 
   /* Sidebar (desktop) */
-  const isPuterApp = import.meta.env?.PROD || (typeof puter !== 'undefined' && puter.env === 'app');
   const sidebarNav = el('div.side-nav');
   const sidebarFoot = el('div.side-foot');
   const avatar = el('span.user-avatar', { 'aria-hidden': 'true' });
@@ -242,12 +241,12 @@ export function mountShell(appRoot) {
    * actually signed in — so it follows the store instead.
    *
    * The business name leads, because that is what the paper is printed for,
-   * with the Puter account it is stored in beneath. Until Settings has a
+   * with the WebOS account it is stored in beneath. Until Settings has a
    * business name the account carries both lines' worth on its own.
    */
   let drawnUser = null;
   function renderUser() {
-    const user = store.user?.username || 'Puter user';
+    const user = store.user?.username || 'WebOS user';
     const business = (store.settings.business?.name || '').trim();
     const key = `${business}|${user}`;
     if (key === drawnUser) return;
@@ -255,7 +254,7 @@ export function mountShell(appRoot) {
     avatar.textContent = (business || user).charAt(0).toUpperCase();
     acctName.textContent = business || user;
     acctName.title = business || user;
-    acctSub.textContent = business ? user : 'Puter account';
+    acctSub.textContent = business ? user : 'WebOS account';
     acctSub.title = acctSub.textContent;
   }
   renderUser();
@@ -376,15 +375,6 @@ export function mountShell(appRoot) {
 
     // Below the rule: the shell's own settings, and the way out of it.
     for (const r of ROUTES.filter((x) => x.foot)) sidebarFoot.append(navItem(r));
-    // Inside the Puter desktop, sessions belong to the OS shell, not the app.
-    if (!isPuterApp) {
-      sidebarFoot.append(el('button.nav-item', {
-        type: 'button',
-        html: icon('logout', 17, 1.7),
-        onclick: confirmSignOut,
-      }, el('span', {}, 'Sign out')));
-    }
-
     for (const r of ROUTES) {
       if (r.tab === false) continue;
       const active = r.hash === activeHash;

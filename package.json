@@ -1,14 +1,13 @@
 {
   "name": "invoicing",
   "version": "1.0.0",
-  "description": "Invoicing and estimates on Puter: quotes, invoices, recurring billing, receipts, and payment links",
+  "description": "Browser invoicing for WebOS with estimates, manual payments, and receipts",
   "type": "module",
   "private": true,
   "scripts": {
     "dev": "vite",
     "build": "vite build",
     "preview": "vite preview",
-    "deploy:email-worker": "puter worker deploy src/workers/email-worker.js invoicing-email",
     "test": "vitest run",
     "test:watch": "vitest"
   },

@@ -1,12 +1,17 @@
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { store, DEFAULT_SETTINGS } from '../src/lib/store.js';
 import { sampleDataset, wipeSampleData } from '../src/lib/sample.js';
 
-/* The same stand-in for Puter that backup.test.js uses, so the wipe can be
+/* The same workspace fixture that backup.test.js uses, so the wipe can be
    exercised through the real store. */
 const kv = new Map();
 const files = new Map();
-globalThis.puter = {
+vi.mock('../src/lib/workspace.js', () => ({
+  projectFiles: () => fixture.fs,
+  projectSettings: () => fixture.kv,
+  projectUser: () => fixture.auth.getUser(),
+}));
+const fixture = {
   auth: { getUser: async () => ({ username: 'test' }) },
   kv: {
     get: async (k) => (kv.has(k) ? kv.get(k) : null),
@@ -32,12 +37,12 @@ beforeEach(() => {
 });
 
 describe('wipeSampleData', () => {
-  it('empties the account but keeps theme, currency, and the share site', async () => {
+  it('clears the sample project and keeps its theme and currency', async () => {
     await store.importAll({
       ...sampleDataset({ settings: { ...DEFAULT_SETTINGS } }),
       settings: {
         ...DEFAULT_SETTINGS, theme: 'dark', currency: 'EUR',
-        share: { subdomain: 'inv-test' }, sampleData: true, onboarded: true,
+        sampleData: true, onboarded: true,
       },
     });
     expect(store.docs().length).toBeGreaterThan(0);
@@ -49,28 +54,5 @@ describe('wipeSampleData', () => {
     expect(store.settings.onboarded).toBe(false);
     expect(store.settings.theme).toBe('dark');
     expect(store.settings.currency).toBe('EUR');
-    expect(store.settings.share).toEqual({ subdomain: 'inv-test' });
-  });
-
-  it('takes a shared sample page offline before dropping its token', async () => {
-    await store.importAll({
-      app: 'invoicing',
-      version: 1,
-      settings: { ...DEFAULT_SETTINGS, sampleData: true, share: { subdomain: 'inv-test' } },
-      clients: [],
-      items: [],
-      recurring: [],
-      docs: {
-        2026: [{
-          id: 'd1', kind: 'invoice', number: 'INV-0001', clientId: '',
-          issueDate: '2026-01-05', dueDate: '2026-01-19', currency: 'USD',
-          items: [], payments: [], status: 'sent', shareToken: 'sampletoken123',
-        }],
-      },
-    });
-    files.set('invoicing-data/public/sampletoken123.html', '<!doctype html>');
-    await wipeSampleData(store);
-    expect(files.has('invoicing-data/public/sampletoken123.html')).toBe(false);
-    expect(store.docs()).toEqual([]);
   });
 });

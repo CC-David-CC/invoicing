@@ -15,7 +15,6 @@ import { emptyState, keepFocus } from '../ui/bits.js';
 import { store, TRASH_DAYS } from '../lib/store.js';
 import { docTotals, fmtMoney, isRefund } from '../lib/money.js';
 import { fmtDate } from '../lib/dates.js';
-import { republishIfShared } from '../lib/share.js';
 
 /**
  * "Deleted today · 30 days left" — the two things a trash row must say.
@@ -150,8 +149,6 @@ export function trashView({ navigate }) {
             // say — the balance, the Paid row, whether a pay link belongs
             // there — exactly as deleting it did from the receipt; the Undo
             // on that toast refreshes the page, and this way back has to too.
-            republishIfShared(store, doc.id)
-              .catch(() => toast('Could not refresh the shared page', { icon: 'wifiOff' }));
           },
           purge: () => store.purgePayment(doc.id, payment.id),
           purgeMessage: `The receipt for this ${isRefund(payment) ? 'refund' : 'payment'} is gone for good.`,

@@ -1,9 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import {
   reminderStage, daysLate, dayCount, reminderValues, lastReminder, reminderNote, reminders,
-  REMINDER_STAGES,
 } from '../src/lib/reminders.js';
-import { buildMessage, TEMPLATE_KEYS, DEFAULT_TEMPLATES, placeholdersFor } from '../src/lib/message.js';
 
 const TODAY = '2026-08-04';
 
@@ -40,13 +38,6 @@ describe('reminderStage', () => {
     expect(daysLate(invoice({ dueDate: '' }), TODAY)).toBe(0);
   });
 
-  it('has a template and a label for every stage', () => {
-    for (const key of Object.keys(REMINDER_STAGES)) {
-      expect(TEMPLATE_KEYS).toContain(key);
-      expect(DEFAULT_TEMPLATES[key].subject).toBeTruthy();
-      expect(DEFAULT_TEMPLATES[key].body).toBeTruthy();
-    }
-  });
 });
 
 describe('dayCount', () => {
@@ -87,41 +78,5 @@ describe('reminder history', () => {
     expect(reminderNote(withReminders(['2026-07-30']), TODAY)).toBe('Reminded 5 days ago');
     expect(reminderNote(withReminders(['2026-07-01', '2026-07-20', '2026-07-30']), TODAY))
       .toBe('Reminded 3×, last 5 days ago');
-  });
-});
-
-describe('reminder messages', () => {
-  const client = { id: 'c1', name: 'Maya Chen', email: 'maya@northwind.example' };
-  const settings = { business: { name: 'Aurora Studio' } };
-
-  it('names how late the invoice is and what is still due', () => {
-    const doc = invoice({ dueDate: '2026-07-05', payments: [{ amount: 400 }] });
-    const stage = reminderStage(doc, TODAY);
-    const { subject, body } = buildMessage(doc, client, settings, {
-      templateKey: stage,
-      link: 'https://x.puter.site/a.html',
-      extra: reminderValues(doc, TODAY),
-    });
-    expect(stage).toBe('reminderLate');
-    expect(subject).toContain('30 days overdue');
-    expect(body).toContain('30 days overdue');
-    expect(body).toMatch(/600/);            // the balance, not the total
-    expect(body).not.toContain('{');
-  });
-
-  it('stays friendly before the due date and mentions no lateness', () => {
-    const doc = invoice({ dueDate: '2026-08-07' });
-    const { subject, body } = buildMessage(doc, client, settings, {
-      templateKey: reminderStage(doc, TODAY),
-      extra: reminderValues(doc, TODAY),
-    });
-    expect(subject).toBe('Invoice INV-0042 is due Aug 7, 2026');
-    expect(body).toContain('friendly reminder');
-    expect(body).not.toMatch(/overdue/);
-  });
-
-  it('offers {days} in the late stages and {daysUntil} before due', () => {
-    expect(placeholdersFor('reminderLate').map(([k]) => k)).toContain('days');
-    expect(placeholdersFor('reminderUpcoming').map(([k]) => k)).toContain('daysUntil');
   });
 });

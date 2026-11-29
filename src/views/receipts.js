@@ -8,7 +8,6 @@ import { store, TRASH_DAYS } from '../lib/store.js';
 import { fmtMoney, isRefund } from '../lib/money.js';
 import { fmtDate } from '../lib/dates.js';
 import { paymentRows, paymentsCsv } from '../lib/acct-csv.js';
-import { republishIfShared } from '../lib/share.js';
 import { savePdf } from '../ui/pdf-action.js';
 
 /**
@@ -72,8 +71,6 @@ export function openReceiptModal(payment, doc) {
                     try {
                       await store.restorePayment(doc.id, payment.id);
                       toast(isRefund(payment) ? 'Refund restored' : 'Payment restored', { icon: 'undo' });
-                      republishIfShared(store, doc.id)
-                        .catch(() => toast('Could not refresh the shared page', { icon: 'wifiOff' }));
                     } catch (err) {
                       console.error(err);
                       toast('Could not restore. Check your connection', { icon: 'wifiOff' });
@@ -82,8 +79,6 @@ export function openReceiptModal(payment, doc) {
                 },
               });
               // A shared page must reflect the restored balance.
-              republishIfShared(store, doc.id)
-                .catch(() => toast('Could not refresh the shared page', { icon: 'wifiOff' }));
             } catch (err) {
               console.error(err);
               toast('Could not delete. Check your connection', { icon: 'wifiOff' });

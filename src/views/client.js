@@ -17,7 +17,6 @@ import { isOpenInvoice, clientTotals, matchesClientFilter, dueDateFor } from '..
 import { overdueAmount } from '../lib/aging.js';
 import { docTotals, fmtMoney } from '../lib/money.js';
 import { todayISO, fmtDate } from '../lib/dates.js';
-import { mailtoUrl } from '../lib/message.js';
 import { savePdf } from '../ui/pdf-action.js';
 import { openClientForm } from './clients.js';
 
@@ -183,7 +182,7 @@ export function clientView({ navigate, params, replaceParams = () => {} }) {
       // a box's own inline content, and the row is a flex container, so a long
       // address left as a bare text node was sliced off mid-word with no
       // ellipsis to say so.
-      client.email && el(import.meta.env?.PROD ? 'span.client-meta-row' : 'a.client-meta-row', { href: mailtoUrl({ to: client.email }), html: icon('mail', 14, 1.6) }, el('span', {}, client.email)),
+      client.email && el('span.client-meta-row', { html: icon('mail', 14, 1.6) }, el('span', {}, client.email)),
       client.phone && el('a.client-meta-row', { href: `tel:${client.phone.replace(/[^\d+]/g, '')}`, html: icon('phone', 14, 1.6) }, el('span', {}, client.phone)),
       client.address && el('span.client-meta-row.multiline', { html: icon('building', 14, 1.6) }, el('span', {}, client.address)),
       client.taxId && el('span.client-meta-row', { html: icon('receipt', 14, 1.6) }, el('span', {}, `Tax ID: ${client.taxId}`)),
@@ -313,11 +312,6 @@ export function openStatement(client, openInvoices, today) {
           html: icon('download', 15, 1.6),
           onclick: () => savePdf((mods) => mods.statementSpec(client, openInvoices, store.settings, { today })),
         }, ' Download PDF'),
-        !import.meta.env?.PROD && client.email ? el('a.btn', {
-          href: mailtoUrl({ to: client.email, subject: `Statement of account · ${summary}` }),
-          target: '_blank', rel: 'noopener',
-          html: icon('mail', 15, 1.6),
-        }, ' Email client') : null,
         el('button.btn.btn-ghost', {
           html: icon('copy', 15, 1.6),
           onclick: () => copyText(statementText(client, openInvoices, today), 'Statement copied as text'),

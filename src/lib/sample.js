@@ -8,7 +8,6 @@ import { uid } from './util.js';
 import { toISO, todayISO, addDays, yearOf } from './dates.js';
 import { formatDocNumber } from './doc.js';
 import { DEFAULT_SETTINGS } from './store.js';
-import { retireSharePages } from './backup.js';
 
 /**
  * A logo for the sample business, embedded exactly like a real upload so the
@@ -226,11 +225,6 @@ export function sampleDataset(store) {
 
 /** One-tap exit from sample mode: everything gone, onboarding reopens. */
 export async function wipeSampleData(store) {
-  // Emailing or sharing a sample document published a real page on the
-  // account's subdomain. The wipe drops the tokens that name those pages,
-  // so they must be taken offline first — exactly as a restore does —
-  // or they would stay live with no way left to unshare them.
-  await retireSharePages(store);
   await store.importAll({
     app: 'invoicing',
     version: 1,
@@ -238,7 +232,6 @@ export async function wipeSampleData(store) {
       ...DEFAULT_SETTINGS,
       theme: store.settings.theme,
       currency: store.settings.currency,
-      share: store.settings.share,
       onboarded: false,
       sampleData: false,
     },

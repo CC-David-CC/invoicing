@@ -6,9 +6,9 @@ const documents={
   async write(path,value){files.set(path,value instanceof Blob?value:new Blob([value]));},
   async delete(path,options){files.delete(path);if(options?.recursive)for(const key of files.keys())if(key.startsWith(path+'/'))files.delete(key);}
 };
-export const projectFiles=()=>import.meta.env?.PROD?documents:globalThis.puter.fs;
-export const projectSettings=()=>import.meta.env?.PROD?settings:globalThis.puter.kv;
-export const projectUser=()=>import.meta.env?.PROD?Promise.resolve(actor):globalThis.puter.auth.getUser();
+export const projectFiles=()=>documents;
+export const projectSettings=()=>settings;
+export const projectUser=()=>Promise.resolve(actor);
 export function initialize(identity,backup,blobs){
   actor={username:identity.displayName,uuid:identity.owner};
   for(const key of ['clients','items','recurring']) values.set('invc:'+key+':v1',JSON.stringify(backup?.[key]||[]));

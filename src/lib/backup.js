@@ -7,7 +7,7 @@
  * input store.importAll() expects.
  */
 
-import { DEFAULT_SETTINGS, SHARE_DIR, isMissingFileError, ownsAttachmentPath } from './store.js';
+import { DEFAULT_SETTINGS, ownsAttachmentPath } from './store.js';
 
 export const BACKUP_VERSION = 1;
 
@@ -183,65 +183,4 @@ export function restoreSummary(counts) {
   if (counts.attachments) parts.push(n(counts.attachments, 'attached file'));
   const list = parts.length > 1 ? `${parts.slice(0, -1).join(', ')} and ${parts.at(-1)}` : parts[0];
   return `${list}${counts.years ? ` from ${counts.years}` : ''}`;
-}
-
-/**
- * Take every share page involved in a restore offline: the ones this account
- * publishes now (their documents are about to be replaced) and the ones named
- * in the backup (whose files may still be live here from an earlier session).
- * Returns how many could not be deleted, so the caller can say so.
- */
-export async function retireSharePages(store, backupTokens = []) {
-  const tokens = new Set();
-  for (const t of backupTokens) if (t) tokens.add(String(t));
-  for (const d of store.docs()) if (d.shareToken) tokens.add(String(d.shareToken));
-  let failed = 0;
-  for (const token of tokens) {
-    // Never build a path out of something that isn't a token.
-    if (!/^[a-z0-9]{6,64}$/i.test(token)) continue;
-    // The published copies of a document's attachments sit in a folder beside
-    // its page, exactly as un-sharing takes both down together: leaving the
-    // folder would keep those files downloadable at a URL somebody kept,
-    // after a restore that reported every page taken offline. Attempt both
-    // deletions, counting the token once if either fails; missing is fine.
-    let tokenFailed = false;
-    try {
-      await puter.fs.delete(`${SHARE_DIR}/${token}`, { recursive: true });
-    } catch (err) {
-      if (!isMissingFileError(err)) tokenFailed = true;
-    }
-    try {
-      await puter.fs.delete(`${SHARE_DIR}/${token}.html`);
-    } catch (err) {
-      if (!isMissingFileError(err)) tokenFailed = true;
-    }
-    if (tokenFailed) failed++;
-  }
-  return failed;
-}
-
-/**
- * Which attachments a restored backup describes but the filesystem does not
- * have. Metadata travels in a backup; the files stay where they are, so a
- * backup carried to another account (or restored after a purge) can name
- * files that are not there — worth reporting, never worth failing over.
- *
- * Capped, because this is one call per file and a restore should not stall
- * on an account with hundreds; the count says when it stopped looking.
- */
-export async function missingAttachments(store, { limit = 200 } = {}) {
-  const entries = store.docs().flatMap((d) => d.attachments || []);
-  let missing = 0;
-  let checked = 0;
-  for (const entry of entries) {
-    if (checked >= limit) break;
-    checked++;
-    try {
-      if (puter.fs.stat) await puter.fs.stat(entry.path);
-      else await puter.fs.read(entry.path);
-    } catch (err) {
-      if (isMissingFileError(err)) missing++;
-    }
-  }
-  return { missing, checked, total: entries.length };
 }

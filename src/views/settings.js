@@ -8,41 +8,11 @@ import { clamp } from '../lib/util.js';
 import { CURRENCIES } from '../lib/money.js';
 import { MAX_TERM_DAYS, settingsTaxes, termDays } from '../lib/doc.js';
 import { LOGO_ACCEPT, isLogoDataUri, logoOf, normalizeHexColor, processLogoFile } from '../lib/brand.js';
-import {
-  parseBackup, restoreSummary, retireSharePages, missingAttachments,
-} from '../lib/backup.js';
 import { openImportWizard } from '../ui/import-wizard.js';
-import {
-  DEFAULT_TEMPLATES, TEMPLATE_KEYS, TEMPLATE_LABELS, allTemplates, placeholdersFor,
-} from '../lib/message.js';
 import { applyTheme, currentTheme } from '../ui/theme.js';
-import { paymentLink } from '../lib/paylink.js';
 import { paymentRows, paymentsCsv } from '../lib/acct-csv.js';
 import { todayISO } from '../lib/dates.js';
-import {
-  offlineEnabled, setOfflineEnabled, readSnapshot, clearSnapshot,
-  serializeSnapshot, writeSnapshot,
-} from '../lib/snapshot.js';
-import { fileSize } from '../lib/util.js';
 
-export async function confirmSignOut() {
-  if (import.meta.env?.PROD) return;
-  const ok = await confirmDialog({
-    title: 'Sign out?',
-    message: 'Your data stays safe in your Puter account and is here when you sign back in.',
-    confirmLabel: 'Sign out',
-    danger: false,
-  });
-  if (!ok) return;
-  // The offline copy is the one place this app puts billing data on a device
-  // rather than in the cloud; signing out is exactly when it must go.
-  clearSnapshot();
-  try {
-    await puter.auth.signOut();
-  } finally {
-    location.reload();
-  }
-}
 
 export function settingsView({ navigate }) {
   const root = el('div.view');
@@ -199,7 +169,7 @@ export function settingsView({ navigate }) {
     // label forwards its clicks to the control it points at.
     field('Logo', el('div.logo-row', {}, logoBox, logoBtn, logoRemove, logoFile),
       { hint: '(optional)', group: true }),
-    el('p.card-sub.brand-hint', {}, 'PNG, JPEG, WebP, or SVG. Large images are resized automatically and embedded in your documents, so shared pages need nothing from the internet.'),
+    el('p.card-sub.brand-hint', {}, 'PNG, JPEG, WebP, or SVG. Large images are resized automatically and embedded in your documents, so they are available offline.'),
     field('Brand color', el('div.color-row', {}, colorInput, tintSample, tintNote, tintClear),
       { hint: '(optional)' }),
   ], () => ({
@@ -580,51 +550,6 @@ export function settingsView({ navigate }) {
     return patch;
   }, countersSaved);
 
-  /* ----- Payment links ----- */
-  const linkPreview = el('p.card-sub.paylink-preview', { 'aria-live': 'polite' });
-  const linkValue = el('input.input', {
-    value: s.paymentLink.value,
-    oninput: updatePreview,
-  });
-  const linkKind = el('select.select', {
-    onchange: () => { syncLinkField(); updatePreview(); },
-  },
-    el('option', { value: 'none', selected: s.paymentLink.kind === 'none' }, 'Off'),
-    el('option', { value: 'paypal', selected: s.paymentLink.kind === 'paypal' }, 'PayPal.me'),
-    el('option', { value: 'custom', selected: s.paymentLink.kind === 'custom' }, 'Custom URL template'));
-  const linkField = field('PayPal.me username or URL template', linkValue);
-
-  function syncLinkField() {
-    const kind = linkKind.value;
-    linkField.hidden = kind === 'none';
-    linkField.querySelector('label').textContent = kind === 'paypal' ? 'PayPal.me username' : 'URL template';
-    linkValue.placeholder = kind === 'paypal'
-      ? 'yourname'
-      : 'https://pay.example.com/?amount={amount}&ref={number}';
-  }
-  function updatePreview() {
-    // store.settings, not the snapshot this view opened with: saving a new
-    // default currency in the card above replaces the settings object, and an
-    // example still quoting the old code contradicts what was just stored.
-    const url = paymentLink({ kind: linkKind.value, value: linkValue.value },
-      { amount: 1234.5, currency: store.settings.currency, number: 'INV-0042' });
-    linkPreview.textContent = url ? `Example: ${url}` : linkKind.value === 'none'
-      ? '' : 'Enter a value to see an example link.';
-  }
-  syncLinkField();
-  updatePreview();
-
-  const paylinkCard = saveCard('Payment links', [
-    el('p.card-sub', {},
-      'Adds a "pay online" link to invoices and shared pages, pre-filled with the amount due. Placeholders for custom templates: {amount}, {currency}, {number}.'),
-    el('div.field-grid', {},
-      field('Provider', selectWrap(linkKind))),
-    linkField,
-    linkPreview,
-  ], () => ({
-    paymentLink: { kind: linkKind.value, value: linkValue.value.trim() },
-  }));
-
   /* ----- Payment instructions ----- */
   const payInstructions = el('textarea.textarea', {
     rows: 3, value: s.paymentInstructions || '',
@@ -699,85 +624,6 @@ export function settingsView({ navigate }) {
         ? { type: 'none', value: 0 }
         : { type: kind, value },
     };
-  });
-
-  /* ----- Message templates ----- */
-  // All templates are edited in one card with a picker, and saved together:
-  // switching between them keeps unsaved edits, because the inputs write
-  // straight into the working copy.
-  const templates = allTemplates(s);
-  let templateKey = TEMPLATE_KEYS[0];
-
-  const tplSubject = el('input.input', {
-    oninput: (e) => { templates[templateKey].subject = e.target.value; },
-  });
-  const tplBody = el('textarea.textarea.compose-body', {
-    rows: 9,
-    oninput: (e) => { templates[templateKey].body = e.target.value; },
-  });
-  const tplLegend = el('p.card-sub.tpl-legend');
-  const tplPicker = el('select.select', {
-    'aria-label': 'Template',
-    onchange: (e) => { templateKey = e.target.value; renderTemplate(); },
-  }, TEMPLATE_KEYS.map((k) => el('option', { value: k }, TEMPLATE_LABELS[k])));
-
-  function renderTemplate() {
-    tplSubject.value = templates[templateKey].subject;
-    tplBody.value = templates[templateKey].body;
-    tplLegend.replaceChildren(
-      el('span', {}, 'Placeholders: '),
-      ...placeholdersFor(templateKey).map(([key, label], i) =>
-        el('span', {}, i ? ', ' : '', el('code.tpl-ph', {}, `{${key}}`), ` ${label}`)),
-      el('span', {}, '. A line whose placeholder has no value is left out.'));
-  }
-  renderTemplate();
-
-  const templatesCard = saveCard('Message templates', [
-    el('p.card-sub', {}, 'The wording used when you email a document. Every message stays editable before it is sent.'),
-    field('Template', selectWrap(tplPicker)),
-    field('Subject', tplSubject),
-    field('Message', tplBody),
-    tplLegend,
-    el('div.side-actions', {},
-      el('button.btn.btn-ghost', {
-        type: 'button',
-        html: icon('undo', 15, 1.6),
-        onclick: () => {
-          templates[templateKey] = { ...DEFAULT_TEMPLATES[templateKey] };
-          renderTemplate();
-          toast('Default wording restored. Save to keep it');
-        },
-      }, ' Reset this template')),
-  ], () => {
-    // Only wording that differs from the shipped default is stored.
-    // Missing keys fall back to lib/message.js by design, so saving an
-    // untouched template verbatim would pin today's default text forever
-    // and cut it off from improved wording in future builds. This also
-    // makes Reset + Save a true reset rather than a copy of the default.
-    // A blank subject or message has no meaning here: templateFor() falls
-    // back to the shipped default on blank, so Save reported success for
-    // wording the card could never show again — reload, and the default was
-    // back. Refuse it, on the template that has it.
-    for (const key of TEMPLATE_KEYS) {
-      const blank = !templates[key].subject.trim() ? 'subject' : !templates[key].body.trim() ? 'body' : null;
-      if (!blank) continue;
-      if (templateKey !== key) {
-        templateKey = key;
-        tplPicker.value = key;
-        renderTemplate();
-      }
-      toast(`Give the ${TEMPLATE_LABELS[key].toLowerCase()} template a ${blank === 'subject' ? 'subject' : 'message'}, or reset it`, { icon: 'alert' });
-      (blank === 'subject' ? tplSubject : tplBody).focus();
-      return null;
-    }
-    const next = { ...store.settings.templates };
-    for (const key of TEMPLATE_KEYS) {
-      const d = DEFAULT_TEMPLATES[key];
-      const t = templates[key];
-      if (t.subject === d.subject && t.body === d.body) delete next[key];
-      else next[key] = { subject: t.subject, body: t.body };
-    }
-    return { templates: next };
   });
 
   /* ----- Appearance ----- */
@@ -861,90 +707,6 @@ export function settingsView({ navigate }) {
       }, ' Export payments as CSV')));
 
   /* ----- Data ----- */
-  const isPuterApp = import.meta.env?.PROD || (typeof puter !== 'undefined' && puter.env === 'app');
-
-  const restoreFile = el('input', {
-    type: 'file', accept: 'application/json,.json', hidden: true,
-    onchange: (e) => {
-      const file = e.target.files?.[0];
-      e.target.value = '';        // re-picking the same file must still fire
-      if (file) restore(file);
-    },
-  });
-  // Downloading a backup reads; putting one back writes the whole account.
-  // Offline that write is refused after the confirm dialog has already told
-  // the user everything they have is about to be replaced — the same reason
-  // every Save button on this page is disabled there.
-  const restoreBtn = el('button.btn', {
-    html: icon('upload', 15, 1.6),
-    disabled: store.readOnly,
-    title: store.readOnly ? 'Reconnect to restore a backup' : null,
-    onclick: () => restoreFile.click(),
-  }, ' Restore from backup');
-
-  async function restore(file) {
-    restoreBtn.disabled = true;
-    try {
-      const result = parseBackup(await file.text());
-      if (!result.ok) {
-        toast(result.error, { icon: 'alert' });
-        return;
-      }
-      const { counts, data, tokens } = result;
-      const ok = await confirmDialog({
-        title: 'Restore this backup?',
-        message: `It holds ${restoreSummary(counts)}. Everything in this account is replaced by it, `
-          + 'including your business profile and numbering. Documents come back unshared, so any '
-          + 'published page is taken offline and can be shared again afterwards.',
-        confirmLabel: 'Replace my data',
-      });
-      if (!ok) return;
-
-      // Replace the data before touching any share page: retiring pages
-      // first meant a failed import had already killed every published
-      // link while the toast below still claimed nothing was changed.
-      // The current tokens are captured now — restored documents come
-      // back unshared, so they are gone from the store afterwards.
-      const current = store.docs().map((d) => d.shareToken).filter(Boolean);
-      // Hosting belongs to the account, not the backup: keeping this
-      // account's own subdomain means restored documents publish to a site
-      // that actually exists (and a fresh account simply gets one on its
-      // first share).
-      await store.importAll({
-        ...data,
-        settings: { ...data.settings, share: store.settings.share || null },
-      });
-      const failed = await retireSharePages(store, [...tokens, ...current]);
-      applyTheme(store.settings.theme || 'system');
-      toast(`Restored ${restoreSummary(counts)}`, { icon: 'circleCheck' });
-      if (failed) toast(`${failed} old share page${failed === 1 ? '' : 's'} could not be taken offline`, { icon: 'alert' });
-      // A backup carries what each document says it has; the files themselves
-      // live in the filesystem and may simply not be there any more. Report
-      // that rather than letting a download fail later with no explanation.
-      if (counts.attachments) {
-        const { missing } = await missingAttachments(store).catch(() => ({ missing: 0 }));
-        if (missing) {
-          toast(`${missing} attached file${missing === 1 ? ' is' : 's are'} no longer in your cloud`, { icon: 'alert' });
-        }
-      }
-      navigate('#/');
-    } catch (err) {
-      console.error(err);
-      toast('Could not restore that backup. Nothing was changed', { icon: 'wifiOff' });
-    } finally {
-      restoreBtn.disabled = false;
-      // A restore that went through has already navigated away, and the
-      // guard inside refocus() sees the button is gone; one that stopped
-      // (a bad file, a refused confirm, a failed write) leaves the user
-      // right here, so put them back on the button they pressed.
-      refocus(restoreBtn);
-    }
-  }
-
-  /* ----- Import from another app ----- */
-  // The way in for someone arriving with forty clients and a folder of
-  // unpaid invoices. Two passes, both mapped by hand, both previewed before
-  // anything is written.
   const importCard = el('section.card.settings-card', {},
     el('h2.card-title', {}, 'Import from a spreadsheet'),
     el('p.card-sub', {},
@@ -968,68 +730,9 @@ export function settingsView({ navigate }) {
         onclick: () => openImportWizard('invoices'),
       }, ' Import open invoices')));
 
-  /* ----- Offline copy ----- */
-  // Off by default and disclosed plainly: everything else in this app lives
-  // in the user's own cloud, and this is the one setting that puts a copy of
-  // their billing data on the device in front of them.
-  const offlineNote = el('p.card-sub', { 'aria-live': 'polite' });
-  const offlineBox = el('input', {
-    type: 'checkbox', checked: offlineEnabled(),
-    onchange: (e) => {
-      const on = e.target.checked;
-      if (!setOfflineEnabled(on)) {
-        e.target.checked = false;
-        toast('This browser will not let the app store anything on the device', { icon: 'alert' });
-        renderOfflineNote();
-        return;
-      }
-      if (on) {
-        const result = writeSnapshot(serializeSnapshot(store.exportAll(), {
-          user: store.user?.username || '',
-        }));
-        toast(result.ok
-          ? 'A copy is kept on this device'
-          : result.error === 'too large'
-            ? 'Your account is larger than this browser will hold; nothing was saved'
-            : 'Could not save a copy on this device', { icon: result.ok ? 'check' : 'alert' });
-        // A copy that cannot be written is not a setting to leave on: the box
-        // stayed ticked over a note promising the copy "as soon as anything
-        // changes", while the background writer refused every time.
-        if (!result.ok) {
-          setOfflineEnabled(false);
-          e.target.checked = false;
-        }
-      } else {
-        toast('The copy on this device was removed', { icon: 'trash' });
-      }
-      renderOfflineNote();
-    },
-  });
-  function renderOfflineNote() {
-    const snapshot = offlineEnabled() ? readSnapshot() : null;
-    offlineNote.textContent = !offlineEnabled()
-      ? 'Nothing about your account is stored on this device.'
-      : snapshot
-        ? `Saved ${new Date(snapshot.savedAt).toLocaleString()} · ${fileSize(snapshot.bytes)} on this device.`
-        : 'Nothing saved yet; the copy is written as soon as anything changes.';
-  }
-  renderOfflineNote();
-
-  const offlineCard = el('section.card.settings-card', {},
-    el('h2.card-title', {}, 'Offline'),
-    el('p.card-sub', {},
-      'Install the app and it keeps working with no connection: the last data it loaded opens '
-      + 'read-only, so invoices, receipts, statements, and reports can all still be read, printed, '
-      + 'and downloaded as PDFs. Making changes needs your cloud.'),
-    el('div.field', {},
-      el('label.check-row', {}, offlineBox,
-        el('span', {}, 'Keep a copy on this device for offline use',
-          el('span.field-hint', {}, ' (removed when you switch this off, and when you sign out)')))),
-    offlineNote);
-
   const dataCard = el('section.card.settings-card', {},
     el('h2.card-title', {}, 'Your data'),
-    el('p.card-sub', {}, 'Everything lives in your own Puter cloud. Download a copy anytime, and put one back if you ever need to.'),
+    el('p.card-sub', {}, 'Save the invoice book in WebOS My files to keep document attachments.'),
     el('div.side-actions', {},
       el('button.btn', {
         html: icon('download', 15, 1.6),
@@ -1039,20 +742,15 @@ export function settingsView({ navigate }) {
           toast('Backup downloaded', { icon: 'download' });
         },
       }, ' Download backup'),
-      !import.meta.env?.PROD && restoreBtn,
-      restoreFile,
-      !isPuterApp && el('button.btn.btn-danger', {
-        html: icon('logout', 15, 1.6),
-        onclick: confirmSignOut,
-      }, ' Sign out')));
+    ));
 
   root.append(
     el('div.page-head', {}, el('div', {},
       el('h1.page-title', {}, 'Settings'),
       el('p.page-sub', {}, store.user?.username ? `Signed in as ${store.user.username}` : 'Your workspace'))),
     el('div.settings-grid', {},
-      businessCard, defaultsCard, savedItemsCard, numberingCard, !import.meta.env?.PROD && paylinkCard, payInstructionsCard,
-      lateFeeCard, templatesCard, appearanceCard, acctCard, importCard, !import.meta.env?.PROD && offlineCard, dataCard)
+      businessCard, defaultsCard, savedItemsCard, numberingCard, payInstructionsCard,
+      lateFeeCard, appearanceCard, acctCard, importCard, dataCard)
   );
 
   // Both of these name the account's currency, which the card above them can
@@ -1069,15 +767,9 @@ export function settingsView({ navigate }) {
   // The sidebar's toggle stamps the theme before it saves — and offline it
   // never saves, so no store event follows the press.
   document.addEventListener('themechange', renderTheme);
-  // The copy is written a moment after the store's event, so the note
-  // repaints on the write itself (main.js says when) — on the store event it
-  // read the previous copy's time and size, and re-parsed the whole copy
-  // for every change on the page.
-  document.addEventListener('snapshotchange', renderOfflineNote);
   root.destroy = () => {
     store.removeEventListener('change', onSettingsChange);
     document.removeEventListener('themechange', renderTheme);
-    document.removeEventListener('snapshotchange', renderOfflineNote);
   };
   return root;
 }

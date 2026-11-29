@@ -20,7 +20,6 @@ import {
 import { billingDefaults, copyItems, defaultTaxes, settingsTaxes, termDays } from '../lib/doc.js';
 import { LANGS, docLang, translator } from '../lib/i18n.js';
 import { chargesUntaxed, taxNoteText, taxNoteValue } from '../lib/taxnote.js';
-import { republishIfShared } from '../lib/share.js';
 import { openClientForm } from './clients.js';
 import { openLineImport } from '../ui/line-import.js';
 
@@ -921,8 +920,6 @@ export function editorView({ navigate, params }) {
       }
       await store.saveDoc(doc);
       // Keep an already-shared page in step with what was just saved.
-      republishIfShared(store, doc.id)
-        .catch(() => toast('Could not refresh the shared page', { icon: 'wifiOff' }));
       toast(mode === 'new-doc' ? `${doc.number} created` : 'Saved');
       if (root.isConnected) navigate(`#/doc/${doc.id}`);
     } catch (err) {
