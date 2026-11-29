@@ -17,7 +17,7 @@ import {
 import {
   CURRENCIES, UNIT_SUGGESTIONS, docTotals, docTaxes, fmtMoney, lineTotal, inBase,
 } from '../lib/money.js';
-import { billingDefaults, copyItems, defaultTaxes, settingsTaxes, termDays } from '../lib/doc.js';
+import { billingDefaults, copyItems, defaultTaxes, settingsTaxes, termDays, hasPaymentHistory } from '../lib/doc.js';
 import { LANGS, docLang, translator } from '../lib/i18n.js';
 import { chargesUntaxed, taxNoteText, taxNoteValue } from '../lib/taxnote.js';
 import { openClientForm } from './clients.js';
@@ -1046,6 +1046,7 @@ export function editorView({ navigate, params }) {
   };
 
   const currencySelect = el('select.select', {
+    disabled: mode === 'edit-doc' && hasPaymentHistory(source),
     onchange: (e) => {
       draft.currency = e.target.value;
       touched.currency = true;
@@ -1057,7 +1058,7 @@ export function editorView({ navigate, params }) {
   const availableLocations = draft.issuer && !savedLocations.some(l => l.id === draft.issuer.id)
     ? [...savedLocations, draft.issuer] : savedLocations;
   const issuerSelect = el('select.select', {
-    disabled: mode === 'edit-doc' && (source.status !== 'draft' || !!source.payments?.length),
+    disabled: mode === 'edit-doc' && (source.status !== 'draft' || hasPaymentHistory(source)),
     onchange: event => {
       const issuer = availableLocations.find(location => location.id === event.target.value);
       draft.issuer = issuer ? { ...issuer } : null;
@@ -1431,7 +1432,8 @@ export function editorView({ navigate, params }) {
           dateInput('issueDate', 'Issue date'),
           isInvoice ? dateInput('dueDate', 'Due date') : dateInput('validUntil', 'Valid until'),
         ]),
-      field('Currency', selectWrap(currencySelect)),
+      field('Currency', selectWrap(currencySelect), { hint: mode === 'edit-doc' && hasPaymentHistory(source)
+        ? 'Fixed after recording a payment or refund' : null }),
       // The client's own purchase-order or reference number, printed in the
       // paper's meta block where their accounts-payable department looks
       // for it. Schedules don't carry one: a PO belongs to a document.

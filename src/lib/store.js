@@ -24,7 +24,7 @@ import {
   todayISO, addDays, daysBetween, yearOf, dueOccurrences, ruleCompleted, issuedCount,
 } from './dates.js';
 import {
-  formatDocNumber, invoiceFromQuote, billingDefaults, termDays, MAX_TERM_DAYS, copyItems,
+  formatDocNumber, invoiceFromQuote, billingDefaults, termDays, MAX_TERM_DAYS, copyItems, hasPaymentHistory,
 } from './doc.js';
 import { refundableTotal, docTaxes, captureReceipt } from './money.js';
 import { billingDate } from './locations.js';
@@ -853,6 +853,10 @@ class Store extends EventTarget {
     this.#assertWritable();
     const year = yearOf(doc.issueDate);
     await this.#loadYear(year);
+    const current = this.doc(doc.id);
+    if (hasPaymentHistory(current) && (current.currency || 'USD') !== (doc.currency || 'USD')) {
+      throw Error('The currency is fixed for an invoice with payment or refund history.');
+    }
     const touched = new Set([year]);
 
     // Track exactly what this save displaces, not a whole-map snapshot:

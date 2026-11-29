@@ -754,12 +754,9 @@ export function settingsView({ navigate }) {
       lateFeeCard, appearanceCard, acctCard, importCard, dataCard)
   );
 
-  // Both of these name the account's currency, which the card above them can
-  // change without this page ever being rebuilt. Repaint them whenever the
-  // settings move so the whole page agrees with what was just saved.
+  // Repaint the summaries after settings edits without replacing other drafts.
   const onSettingsChange = () => {
     syncLateFee();
-    updatePreview();
     refreshCounters();
     renderItemsCount();
     renderTheme();

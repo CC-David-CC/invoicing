@@ -123,6 +123,18 @@ describe('payments while receipt numbering is pending', () => {
     expect(store.doc('D1').payments.map(p => p.receiptSnapshot)).toEqual([expected[1], expected[2], expected[0]]);
   });
 
+  it('keeps the invoice currency while a payment is active or recoverable', async () => {
+    const store = await freshStore();
+    await store.init();
+    await store.saveDoc(doc({ currency: 'USD' }));
+    const payment = await store.addPayment('D1', { amount: 40 });
+    const changeCurrency = () => store.saveDoc({ ...store.doc('D1'), currency: 'EUR' });
+    await expect(changeCurrency()).rejects.toThrow('currency is fixed');
+    await store.deletePayment('D1', payment.id);
+    await expect(changeCurrency()).rejects.toThrow('currency is fixed');
+    expect(store.doc('D1').currency).toBe('USD');
+  });
+
   it('keeps both payments when two recordings overlap', async () => {
     const store = await freshStore();
     await store.init();

@@ -14,6 +14,8 @@ import { round2 } from './util.js';
 import { docTotals } from './money.js';
 import { yearOf, todayISO } from './dates.js';
 
+export const hasPaymentHistory = doc => !!(doc?.payments?.length || doc?.trashedPayments?.length);
+
 /**
  * The named taxes settings prescribe for new documents. An account that
  * predates the list (or emptied it) falls back to the single default
