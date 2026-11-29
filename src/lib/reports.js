@@ -337,13 +337,14 @@ export function summaryLines(report, key) {
  * on screen. `aged` is the aging() of the same documents; without one the
  * file simply carries no aging section.
  */
-export function reportCsv(report, aged = null) {
+export function reportCsv(report, aged = null, locationName = null) {
   const rows = [];
   const line = (...cells) => rows.push(cells.map(csvEscape).join(','));
   const money = (n) => (Number(n) || 0).toFixed(2);
 
   line('Invoicing report', report.label);
   line('From', report.start, 'to', report.end);
+  if (locationName) line('Billing location', locationName);
   rows.push('');
 
   // Written off is a period total, not a monthly series: like the two counts

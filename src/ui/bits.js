@@ -7,7 +7,7 @@ import { store } from '../lib/store.js';
 import { docStatus, STATUS_META } from '../lib/doc.js';
 import { docTotals, fmtMoney } from '../lib/money.js';
 import { fmtDate } from '../lib/dates.js';
-import { billingDate } from '../lib/locations.js';
+import { billingDate, MAIN_LOCATION } from '../lib/locations.js';
 import { overdueAmount } from '../lib/aging.js';
 import { TAX_NOTE_PRESETS, isTaxNotePreset } from '../lib/taxnote.js';
 
@@ -201,6 +201,14 @@ export function field(label, control, { hint = null, group = false } = {}) {
 
 export function selectWrap(select) {
   return el('div.select-wrap', {}, select);
+}
+
+export function billingLocationSelect(locations, current, onChange) {
+  if (!locations.length) return null;
+  const options = [['', 'All billing locations'], [MAIN_LOCATION, 'Main business profile'],
+    ...locations.map(location => [location.id, location.name])];
+  return selectWrap(el('select.select', { 'aria-label': 'Billing location', onchange: event => onChange(event.target.value) },
+    options.map(([value, label]) => el('option', { value, selected: value === current }, label))));
 }
 
 /** Trigger a client-side file download. */

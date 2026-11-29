@@ -10,15 +10,16 @@ import { el, clear, append } from '../ui/dom.js';
 import { icon } from '../ui/icons.js';
 import { toast } from '../ui/toast.js';
 import { openModal, confirmDialog } from '../ui/modal.js';
-import { docRow, emptyState, moneyLines, copyText, debounceInput, keepFocus } from '../ui/bits.js';
+import { docRow, emptyState, moneyLines, copyText, debounceInput, keepFocus, billingLocationSelect } from '../ui/bits.js';
 import { statementHTML } from '../ui/paper.js';
 import { store, TRASH_DAYS } from '../lib/store.js';
 import { isOpenInvoice, clientTotals, matchesClientFilter, dueDateFor } from '../lib/doc.js';
 import { overdueAmount } from '../lib/aging.js';
 import { docTotals, fmtMoney } from '../lib/money.js';
-import { todayISO, fmtDate } from '../lib/dates.js';
+import { fmtDate } from '../lib/dates.js';
 import { savePdf } from '../ui/pdf-action.js';
 import { openClientForm } from './clients.js';
+import { billingDate, MAIN_LOCATION, matchesBillingLocation, issuerSettings } from '../lib/locations.js';
 
 const FILTERS = [
   { value: 'all', label: 'All' },
@@ -29,6 +30,8 @@ const FILTERS = [
 ];
 
 export function clientView({ navigate, params, replaceParams = () => {} }) {
+  const locations = store.settings.locations ?? [];
+  let locationId = [MAIN_LOCATION, ...locations.map(location => location.id)].includes(params.location) ? params.location : '';
   const root = el('div.view');
   let filter = FILTERS.some((f) => f.value === params.f) ? params.f : 'all';
   let query = '';
@@ -60,7 +63,7 @@ export function clientView({ navigate, params, replaceParams = () => {} }) {
         onclick: () => {
           filter = f.value;
           // In the address, so Back from a document lands on this slice.
-          replaceParams({ f: filter === 'all' ? undefined : filter });
+          syncScope();
           renderChips();
           renderList();
           // The rebuild destroyed the pressed chip; keep focus on its twin.
@@ -95,8 +98,15 @@ export function clientView({ navigate, params, replaceParams = () => {} }) {
       return;
     }
 
-    const today = todayISO();
-    const docs = store.docsForClient(client.id);
+    const issuer = locations.find(location => location.id === locationId);
+    const today = billingDate(issuer);
+    const allDocs = store.docsForClient(client.id);
+    const docs = allDocs.filter(doc => matchesBillingLocation(doc, locationId));
+    const locationSelect = billingLocationSelect(locations, locationId, value => {
+      locationId = value;
+      syncScope();
+      render();
+    });
     const totals = clientTotals(docs, today);
     const openInvoices = docs.filter((d) => isOpenInvoice(d, today));
     // The count under "Billed" counts the invoices whose money is in the
@@ -116,7 +126,7 @@ export function clientView({ navigate, params, replaceParams = () => {} }) {
     const actions = store.readOnly ? [
       el('button.btn', {
         html: icon('receipt', 15, 1.6),
-        onclick: () => openStatement(client, openInvoices, today),
+        onclick: () => openStatement(client, openInvoices, today, issuer),
       }, ' Statement'),
     ] : [
       el('button.btn.btn-primary', {
@@ -129,7 +139,7 @@ export function clientView({ navigate, params, replaceParams = () => {} }) {
       }, ' New estimate'),
       el('button.btn', {
         html: icon('receipt', 15, 1.6),
-        onclick: () => openStatement(client, openInvoices, today),
+        onclick: () => openStatement(client, openInvoices, today, issuer),
       }, ' Statement'),
       el('button.btn', {
         html: icon('pencil', 15, 1.6),
@@ -140,8 +150,8 @@ export function clientView({ navigate, params, replaceParams = () => {} }) {
         onclick: async () => {
           const ok = await confirmDialog({
             title: `Delete ${title}?`,
-            message: (docs.length
-              ? `Their ${docs.length} document${docs.length === 1 ? ' stays' : 's stay'} in your records without a client attached. `
+            message: (allDocs.length
+              ? `Their ${allDocs.length} document${allDocs.length === 1 ? ' stays' : 's stay'} in your records without a client attached. `
               : '')
               + `They move to the trash, recoverable for ${TRASH_DAYS} days — restoring re-attaches every document.`,
           });
@@ -247,7 +257,7 @@ export function clientView({ navigate, params, replaceParams = () => {} }) {
         statTile('Collected', moneyLines(totals.collected, zero), 'Payments received'),
         statTile('Open', moneyLines(totals.open, zero),
           openInvoices.length ? `${openInvoices.length} invoice${openInvoices.length === 1 ? '' : 's'} awaiting payment` : 'Nothing outstanding')),
-      el('div.toolbar', {}, el('div.search-wrap', { html: icon('search', 17, 1.6) }, searchInput)),
+      el('div.toolbar', {}, el('div.search-wrap', { html: icon('search', 17, 1.6) }, searchInput), locationSelect),
       chipRow,
       listWrap,
     ]);
@@ -261,6 +271,10 @@ export function clientView({ navigate, params, replaceParams = () => {} }) {
     } else {
       restoreFocus();
     }
+  }
+
+  function syncScope() {
+    replaceParams({ f: filter === 'all' ? undefined : filter, location: locationId || undefined });
   }
 
   function statTile(label, valueNode, sub) {
@@ -284,9 +298,10 @@ export function clientView({ navigate, params, replaceParams = () => {} }) {
  * way a receipt prints, so what comes out of the printer is the page the
  * client asked for.
  */
-export function openStatement(client, openInvoices, today) {
+export function openStatement(client, openInvoices, today, issuer = null) {
+  const settings = issuerSettings(store.settings, issuer);
   const paper = el('div.paper.statement-paper', {
-    html: statementHTML(client, openInvoices, store.settings, { today }),
+    html: statementHTML(client, openInvoices, settings, { today }),
   });
   const summary = openInvoices.length
     ? `${openInvoices.length} open invoice${openInvoices.length === 1 ? '' : 's'}`
@@ -310,7 +325,7 @@ export function openStatement(client, openInvoices, today) {
         }, ' Print'),
         el('button.btn', {
           html: icon('download', 15, 1.6),
-          onclick: () => savePdf((mods) => mods.statementSpec(client, openInvoices, store.settings, { today })),
+          onclick: () => savePdf((mods) => mods.statementSpec(client, openInvoices, settings, { today })),
         }, ' Download PDF'),
         el('button.btn.btn-ghost', {
           html: icon('copy', 15, 1.6),

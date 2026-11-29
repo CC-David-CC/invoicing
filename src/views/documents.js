@@ -6,7 +6,7 @@ import { store } from '../lib/store.js';
 import { docStatus } from '../lib/doc.js';
 import { docTotals, fmtMoney } from '../lib/money.js';
 import { fmtDate } from '../lib/dates.js';
-import { docRow, emptyState, moneyLines, debounceInput, keepFocus } from '../ui/bits.js';
+import { docRow, emptyState, moneyLines, debounceInput, keepFocus, billingLocationSelect } from '../ui/bits.js';
 import { AGING_BUCKETS, agingParts, overdueAmount } from '../lib/aging.js';
 import { isOpenInvoice } from '../lib/doc.js';
 import { billingDate, MAIN_LOCATION, matchesBillingLocation } from '../lib/locations.js';
@@ -80,17 +80,12 @@ function documentsView(kind, { navigate, params, replaceParams = () => {} }) {
 
   const chipRow = el('div.chip-row', { role: 'group', 'aria-label': 'Filter by status' });
   const ageWrap = el('div');
-  const locationSelect = el('select.select', {
-    'aria-label': 'Billing location',
-    onchange: (event) => {
-      locationId = event.target.value;
+  const locationSelect = billingLocationSelect(locations, locationId, value => {
+      locationId = value;
       clearAge();
       syncHash();
       renderList();
-    },
-  }, [['', 'All billing locations'], [MAIN_LOCATION, 'Main business profile'],
-    ...locations.map(location => [location.id, location.name])].map(([value, label]) =>
-    el('option', { value, selected: value === locationId }, label)));
+  });
 
   function renderChips() {
     clear(chipRow);
@@ -290,7 +285,7 @@ function documentsView(kind, { navigate, params, replaceParams = () => {} }) {
         }, isInvoice ? ' New invoice' : ' New estimate'))),
     el('div.toolbar', {},
       el('div.search-wrap', { html: icon('search', 17, 1.6) }, searchInput),
-      locations.length ? el('div.select-wrap', {}, locationSelect) : null,
+      locationSelect,
     ),
     chipRow,
     ageWrap,

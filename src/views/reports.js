@@ -10,7 +10,7 @@
 import { el, clear, append } from '../ui/dom.js';
 import { icon } from '../ui/icons.js';
 import { toast } from '../ui/toast.js';
-import { emptyState, moneyLines, download, keepFocus } from '../ui/bits.js';
+import { emptyState, moneyLines, download, keepFocus, billingLocationSelect } from '../ui/bits.js';
 import { store } from '../lib/store.js';
 import { fmtMoney } from '../lib/money.js';
 import { yearOf, fmtDate } from '../lib/dates.js';
@@ -110,25 +110,20 @@ export function reportsView({ params = {}, replaceParams = () => {} } = {}) {
       'aria-label': period.kind === 'quarter' ? 'Quarter' : 'Month',
       onchange: (e) => { period.index = Number(e.target.value); render(); },
     }, parts.map(([value, label]) => el('option', { value, selected: value === period.index }, label)));
-    const locationSelect = el('select.select', {
-      'aria-label': 'Billing location',
-      onchange: event => {
+    const locationSelect = billingLocationSelect(locations, locationId, value => {
         const currentYear = period.year === Number(yearOf(today));
-        locationId = event.target.value;
+        locationId = value;
         today = locationDay();
         if (currentYear) period.year = Number(yearOf(today));
         currency = null;
         render();
-      },
-    }, [['', 'All billing locations'], [MAIN_LOCATION, 'Main business profile'],
-      ...locations.map(location => [location.id, location.name])].map(([value, label]) =>
-      el('option', { value, selected: value === locationId }, label)));
+    });
 
     append(controls, [
       kindSeg,
       el('div.rep-selects', {},
         period.kind !== 'year' ? el('div.select-wrap', {}, partSelect) : null,
-        locations.length ? el('div.select-wrap', {}, locationSelect) : null,
+        locationSelect,
         el('div.select-wrap', {}, yearSelect)),
     ]);
   }
@@ -416,7 +411,8 @@ export function reportsView({ params = {}, replaceParams = () => {} } = {}) {
         issuedThrough: report.end,
       });
       download(`invoicing-report-${periodLabel(period).replace(/\s+/g, '-')}.csv`,
-        reportCsv(report, aged), 'text/csv');
+        reportCsv(report, aged, locationId === MAIN_LOCATION ? 'Main business profile'
+          : locations.find(location => location.id === locationId)?.name), 'text/csv');
       toast('Report exported', { icon: 'download' });
     },
   }, ' Export CSV');
