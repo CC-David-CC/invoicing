@@ -12,6 +12,7 @@ import { openImportWizard } from '../ui/import-wizard.js';
 import { applyTheme, currentTheme } from '../ui/theme.js';
 import { paymentRows, paymentsCsv } from '../lib/acct-csv.js';
 import { todayISO } from '../lib/dates.js';
+import { billingLocationsCard } from './locations.js';
 
 
 export function settingsView({ navigate }) {
@@ -749,7 +750,7 @@ export function settingsView({ navigate }) {
       el('h1.page-title', {}, 'Settings'),
       el('p.page-sub', {}, store.user?.username ? `Signed in as ${store.user.username}` : 'Your workspace'))),
     el('div.settings-grid', {},
-      businessCard, defaultsCard, savedItemsCard, numberingCard, payInstructionsCard,
+      businessCard, billingLocationsCard(), defaultsCard, savedItemsCard, numberingCard, payInstructionsCard,
       lateFeeCard, appearanceCard, acctCard, importCard, dataCard)
   );
 

@@ -10,7 +10,7 @@ import {
 import { uid, fileSize } from '../lib/util.js';
 import { docStatus, isWrittenOff, dueDateFor } from '../lib/doc.js';
 import { docTotals, fmtMoney, isRefund, refundableTotal, fxRateFor, inBase } from '../lib/money.js';
-import { todayISO, fmtDate, freqLabel, isISODate, MIN_DATE, MAX_DATE } from '../lib/dates.js';
+import { fmtDate, freqLabel, isISODate, MIN_DATE, MAX_DATE } from '../lib/dates.js';
 import { lateFeePolicy, lateFeeAmount, lateFeeItemName, balanceWithLateFee } from '../lib/latefee.js';
 import { overdueAmount } from '../lib/aging.js';
 import {
@@ -18,6 +18,7 @@ import {
 } from '../lib/reminders.js';
 import { savePdf } from '../ui/pdf-action.js';
 import { openReceiptModal } from './receipts.js';
+import { billingDate } from '../lib/locations.js';
 
 const PAY_METHODS = ['Bank transfer', 'Card', 'Cash', 'PayPal', 'Check', 'Other'];
 
@@ -39,7 +40,7 @@ export function detailView({ navigate, params }) {
   const pinDate = (e) => {
     if (!e.target.value || isISODate(e.target.value)) return;
     toast('Enter a year between 1000 and 9999', { icon: 'alert' });
-    e.target.value = todayISO();
+    e.target.value = billingDate(store.doc(params.id)?.issuer);
   };
 
   const act = async (fn, failMsg = 'Could not save. Check your connection') => {
@@ -74,7 +75,7 @@ export function detailView({ navigate, params }) {
       restoreFocus();
       return;
     }
-    const today = todayISO();
+    const today = billingDate(doc.issuer);
     const status = docStatus(doc, today);
     const isInvoice = doc.kind === 'invoice';
     const client = store.client(doc.clientId);
@@ -630,7 +631,7 @@ export function detailView({ navigate, params }) {
    */
   function openWriteOffModal(doc) {
     const t = docTotals(doc);
-    const date = el('input.input', { type: 'date', value: todayISO(), min: MIN_DATE, max: MAX_DATE, onchange: pinDate });
+    const date = el('input.input', { type: 'date', value: billingDate(doc.issuer), min: MIN_DATE, max: MAX_DATE, onchange: pinDate });
     const reason = el('input.input', {
       placeholder: 'Client dissolved, dispute settled, too small to chase…',
       maxlength: '400',
@@ -708,7 +709,7 @@ export function detailView({ navigate, params }) {
       value: start === '' ? '' : Number(start).toFixed(2),
       inputmode: 'decimal', required: true,
     });
-    const date = el('input.input', { type: 'date', value: todayISO(), min: MIN_DATE, max: MAX_DATE, onchange: pinDate });
+    const date = el('input.input', { type: 'date', value: billingDate(doc.issuer), min: MIN_DATE, max: MAX_DATE, onchange: pinDate });
     const method = el('select.select', {},
       PAY_METHODS.map((m) => el('option', { value: m }, m)));
     const note = el('input.input', {
@@ -766,7 +767,7 @@ export function detailView({ navigate, params }) {
         saveBtn.disabled = true;
         try {
           const p = await store.addPayment(doc.id, {
-            date: date.value || todayISO(),
+            date: date.value || billingDate(doc.issuer),
             amount: amt,
             method: method.value,
             note: note.value,

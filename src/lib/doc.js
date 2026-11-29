@@ -258,6 +258,7 @@ export function invoiceFromQuote(quote, { id, number, issueDate, dueDate }) {
     kind: 'invoice',
     number,
     clientId: quote.clientId,
+    ...(quote.issuer ? { issuer: { ...quote.issuer } } : {}),
     issueDate,
     dueDate,
     currency: quote.currency,

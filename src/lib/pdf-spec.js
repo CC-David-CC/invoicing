@@ -1,3 +1,4 @@
+import { issuerSettings } from './locations.js';
 /**
  * Turning a document into the shape lib/pdf.js draws.
  *
@@ -122,6 +123,7 @@ const shell = (settings, tr) => ({
 /** An invoice or estimate, exactly as the paper renders it. */
 export function docSpec(doc, client, settings, { today = null, payLink = null } = {}) {
   const t = docTotals(doc);
+  settings = issuerSettings(settings, doc.issuer);
   const lang = docLang(doc, client);
   const tr = translator(lang);
   const isInvoice = doc.kind === 'invoice';
@@ -243,6 +245,7 @@ export function docSpec(doc, client, settings, { today = null, payLink = null } 
 /** A receipt for one payment, or a refund receipt for money sent back. */
 export function receiptSpec(payment, doc, client, settings) {
   const t = receiptTotals(payment, doc);
+  settings = issuerSettings(settings, t.issuer ?? doc.issuer);
   const lang = docLang(doc, client);
   const tr = translator(lang);
   const refund = isRefund(payment);

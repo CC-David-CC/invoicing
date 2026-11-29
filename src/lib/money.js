@@ -287,7 +287,8 @@ export function docTotals(doc) {
 
 export function captureReceipt(doc, payments) {
   const { total, paid, balance } = docTotals({ ...doc, payments });
-  return { total, paid, balance, currency: doc.currency || 'USD', invoiceNumber: String(doc.number ?? '') };
+  return { total, paid, balance, currency: doc.currency || 'USD', invoiceNumber: String(doc.number ?? ''),
+    ...(doc.issuer ? { issuer: { ...doc.issuer } } : {}) };
 }
 
 export function validReceiptSnapshot(value) {

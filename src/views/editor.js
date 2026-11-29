@@ -11,7 +11,7 @@ import { field, selectWrap, emptyState, taxNoteControl } from '../ui/bits.js';
 import { store } from '../lib/store.js';
 import { uid, clamp } from '../lib/util.js';
 import {
-  todayISO, addDays, addMonthsClamped, daysBetween, fmtDate, FREQUENCIES,
+  addDays, addMonthsClamped, daysBetween, fmtDate, FREQUENCIES,
   issuedCount, remainingOccurrences, ruleCompleted, isISODate, MIN_DATE, MAX_DATE,
 } from '../lib/dates.js';
 import {
@@ -22,11 +22,10 @@ import { LANGS, docLang, translator } from '../lib/i18n.js';
 import { chargesUntaxed, taxNoteText, taxNoteValue } from '../lib/taxnote.js';
 import { openClientForm } from './clients.js';
 import { openLineImport } from '../ui/line-import.js';
+import { billingDate } from '../lib/locations.js';
 
 export function editorView({ navigate, params }) {
   const root = el('div.view');
-  const today = todayISO();
-
   /* ----- Resolve what is being edited ----- */
   let mode; // 'new-doc' | 'edit-doc' | 'new-rule' | 'edit-rule'
   let source = null;
@@ -94,7 +93,10 @@ export function editorView({ navigate, params }) {
   // the blank form it always did.
   const fromDoc = isNew && !isRule && params.from ? store.doc(params.from) : null;
   const copyFrom = fromDoc && fromDoc.kind === kind ? fromDoc : null;
-  const startDefaults = billingDefaults(s,
+  const initialIssuer = source?.issuer ?? copyFrom?.issuer;
+  const today = billingDate(initialIssuer);
+  const locationDefaults = () => ({ ...s, currency: draft.issuer?.currency || s.currency });
+  const startDefaults = billingDefaults({ ...s, currency: initialIssuer?.currency || s.currency },
     isNew ? store.client(params.client || copyFrom?.clientId) : null);
   // How far the copy's issue date moves; its payment plan shifts by the same
   // offset, exactly as store.duplicateDoc does, so "half on signing, half a
@@ -136,6 +138,7 @@ export function editorView({ navigate, params }) {
     // deleted since, and an id the select cannot name would ride along
     // unseen and re-attach when the client is restored.
     clientId: params.client || (store.client(copyFrom?.clientId) ? copyFrom.clientId : ''),
+    ...(initialIssuer ? { issuer: { ...initialIssuer } } : {}),
     currency: copyFrom?.currency || startDefaults.currency,
     // The copied lines get the same string-name guarantee the edit path
     // gives loaded data, and fresh copies of their mutable innards.
@@ -192,7 +195,7 @@ export function editorView({ navigate, params }) {
    * rate, a date, or a note someone typed.
    */
   const touched = {
-    currency: false, taxes: false, notes: false, dueDate: false, validUntil: false,
+    currency: false, taxes: false, notes: false, dueDate: false, validUntil: false, issueDate: false, nextDue: false,
   };
   if (!draft.items.length) draft.items.push({ id: uid(), name: '', qty: 1, rate: '' });
 
@@ -852,6 +855,7 @@ export function editorView({ navigate, params }) {
           name: draft.name?.trim()
             || (client ? `${client.company || client.name} · ${fmtMoney(docTotals({ ...draft, items }).total, draft.currency)}` : 'Recurring invoice'),
           clientId: draft.clientId || '',
+          ...(draft.issuer ? { issuer: { ...draft.issuer } } : {}),
           currency: draft.currency,
           items,
           taxes: cleanTaxes(draft.taxes),
@@ -875,7 +879,7 @@ export function editorView({ navigate, params }) {
         toast(mode === 'edit-rule' ? 'Recurring invoice updated' : 'Recurring invoice scheduled', { icon: 'repeat' });
         // A schedule dated today (or backdated) should act now, not at the
         // next reload; boot is the only other place that generates.
-        if (!rule.paused && !ruleCompleted(rule) && rule.nextDue && rule.nextDue <= todayISO()) {
+        if (!rule.paused && !ruleCompleted(rule) && rule.nextDue && rule.nextDue <= billingDate(rule.issuer)) {
           const n = await store.processRecurringDue().catch(() => 0);
           if (n) toast(`${n} invoice${n === 1 ? '' : 's'} drafted from the schedule`, { icon: 'repeat' });
         }
@@ -949,6 +953,7 @@ export function editorView({ navigate, params }) {
   function draftFields(items) {
     return {
       clientId: draft.clientId || '',
+      issuer: draft.issuer ? { ...draft.issuer } : null,
       issueDate: draft.issueDate,
       ...(isInvoice ? { dueDate: draft.dueDate } : { validUntil: draft.validUntil }),
       reference: (draft.reference || '').trim(),
@@ -1027,7 +1032,7 @@ export function editorView({ navigate, params }) {
           return;
         }
         draft[prop] = e.target.value;
-        if (prop === 'dueDate' || prop === 'validUntil') touched[prop] = true;
+        if (Object.hasOwn(touched, prop)) touched[prop] = true;
         if (prop === 'issueDate') {
           applyIssueTerms();
           renderNumberPreview();
@@ -1047,6 +1052,37 @@ export function editorView({ navigate, params }) {
       currencyChanged();
     },
   }, CURRENCIES.map((c) => el('option', { value: c.code, selected: c.code === draft.currency }, c.code)));
+
+  const savedLocations = s.locations ?? [];
+  const availableLocations = draft.issuer && !savedLocations.some(l => l.id === draft.issuer.id)
+    ? [...savedLocations, draft.issuer] : savedLocations;
+  const issuerSelect = el('select.select', {
+    disabled: mode === 'edit-doc' && (source.status !== 'draft' || !!source.payments?.length),
+    onchange: event => {
+      const issuer = availableLocations.find(location => location.id === event.target.value);
+      draft.issuer = issuer ? { ...issuer } : null;
+      if (isNew) {
+        const prop = isRule ? 'nextDue' : 'issueDate';
+        if (!touched[prop]) {
+          draft[prop] = billingDate(draft.issuer);
+          dateInputs[prop].value = draft[prop];
+          applyIssueTerms();
+          if (isRule) renderEndNote();
+          else renderNumberPreview();
+        }
+      }
+      if (!touched.currency && (isNew || source?.status === 'draft')) {
+        const { currency } = billingDefaults(locationDefaults(), store.client(draft.clientId));
+        draft.currency = currency;
+        currencySelect.value = currency;
+        currencyChanged();
+      }
+    },
+  },
+  el('option', { value: '', selected: !draft.issuer }, 'Main business profile'),
+  availableLocations.map(location => el('option', {
+    value: location.id, selected: draft.issuer?.id === location.id,
+  }, location.name)));
 
   /**
    * Everything drawn in the document's currency, repainted together: each
@@ -1220,7 +1256,7 @@ export function editorView({ navigate, params }) {
     // client switch left it promising a sentence the paper would not print.
     renderTaxNotePreview();
     if (!isNew) return;
-    const d = billingDefaults(s, store.client(draft.clientId));
+    const d = billingDefaults(locationDefaults(), store.client(draft.clientId));
     if (!touched.currency && draft.currency !== d.currency) {
       draft.currency = d.currency;
       currencySelect.value = d.currency;
@@ -1378,6 +1414,7 @@ export function editorView({ navigate, params }) {
           applyClientDefaults();
         }),
       }, ' New'))),
+    availableLocations.length ? field('Billing location', selectWrap(issuerSelect)) : null,
     el('div.field-grid', {},
       ...(isRule
         ? [

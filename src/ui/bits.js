@@ -6,7 +6,8 @@ import { toast } from './toast.js';
 import { store } from '../lib/store.js';
 import { docStatus, STATUS_META } from '../lib/doc.js';
 import { docTotals, fmtMoney } from '../lib/money.js';
-import { fmtDate, todayISO } from '../lib/dates.js';
+import { fmtDate } from '../lib/dates.js';
+import { billingDate } from '../lib/locations.js';
 import { overdueAmount } from '../lib/aging.js';
 import { TAX_NOTE_PRESETS, isTaxNotePreset } from '../lib/taxnote.js';
 
@@ -31,7 +32,7 @@ function itemsSummary(doc) {
 export function docRow(doc, { showClient = true } = {}) {
   const client = store.client(doc.clientId);
   const t = docTotals(doc);
-  const today = todayISO();
+  const today = billingDate(doc.issuer);
   const status = docStatus(doc, today);
   // On a payment plan only the installment whose date has passed is late;
   // beside an Overdue chip "$1,902.40 due" read as though all of it were,

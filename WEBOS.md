@@ -10,3 +10,4 @@ The .invoicebook file carries the app's versioned backup including invoices by y
 2. Save as Review.invoicebook. Close, sign in afresh and reopen from My files. Check the payment receipt and balance. Record the balance payment, save and reopen to verify Paid.
 3. Try Save as at an occupied name while an edit is pending. Verify the existing file stays intact and the edit can still be saved.
 4. Under Anon create a separate invoice, save and reopen the temporary book. A new guest session should show neither the previous guest book nor the account file.
+5. In a signed-in book, add two billing locations with different currencies and time zones. Issue a quote from each, convert a quote to an invoice, and check the issuer after saving and reopening. Filter Reports by location and verify each location’s currency and outstanding balance.

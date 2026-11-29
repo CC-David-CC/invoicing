@@ -2,19 +2,27 @@ import '../src/styles/index.css';
 import {store,ownsAttachmentPath} from '../src/lib/store.js';
 import {validateBackup} from '../src/lib/backup.js';
 import {validReceiptSnapshot} from '../src/lib/money.js';
+import {validLocation} from '../src/lib/locations.js';
 import {initialize,projectFiles} from '../src/lib/workspace.js';
 import {mountShell} from '../src/ui/shell.js';
 import {applyTheme} from '../src/ui/theme.js';
 
 function references(backup){
+  const locations=backup.settings?.locations??[];
+  if(!Array.isArray(locations)||!locations.every(validLocation)||new Set(locations.map(location=>location.id)).size!==locations.length)
+    throw Error('Invalid billing locations.');
+  if((backup.recurring??[]).some(rule=>rule?.issuer!=null&&!validLocation(rule.issuer)))
+    throw Error('Invalid recurring invoice location.');
   const seen=new Set(),refs=[];
   for(const [year,list] of Object.entries(backup.docs)){
     if(!/^\d{4}$/.test(year)||!Array.isArray(list))throw Error('Invalid billing year.');
     for(const d of list){
       if(!d?.id||seen.has(d.id)||!['invoice','quote'].includes(d.kind)||!Array.isArray(d.items)||!Array.isArray(d.payments))throw Error('Invalid billing document.');
+      if(d.issuer!=null&&!validLocation(d.issuer))throw Error('Invalid invoice location.');
       if(d.trashedPayments!=null&&!Array.isArray(d.trashedPayments))throw Error('Invalid removed payment records.');
       for(const payment of [...d.payments,...(d.trashedPayments??[])]){
-        if(payment?.receiptSnapshot!==undefined&&!validReceiptSnapshot(payment.receiptSnapshot))throw Error('Invalid issued receipt totals.');
+        if(payment?.receiptSnapshot!==undefined&&(!validReceiptSnapshot(payment.receiptSnapshot)||
+          (payment.receiptSnapshot.issuer!=null&&!validLocation(payment.receiptSnapshot.issuer))))throw Error('Invalid issued receipt totals.');
       }
       seen.add(d.id);
       for(const a of d.attachments||[]){

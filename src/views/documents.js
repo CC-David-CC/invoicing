@@ -5,10 +5,11 @@ import { icon } from '../ui/icons.js';
 import { store } from '../lib/store.js';
 import { docStatus } from '../lib/doc.js';
 import { docTotals, fmtMoney } from '../lib/money.js';
-import { todayISO, fmtDate } from '../lib/dates.js';
+import { fmtDate } from '../lib/dates.js';
 import { docRow, emptyState, moneyLines, debounceInput, keepFocus } from '../ui/bits.js';
 import { AGING_BUCKETS, agingParts, overdueAmount } from '../lib/aging.js';
 import { isOpenInvoice } from '../lib/doc.js';
+import { billingDate, MAIN_LOCATION, matchesBillingLocation } from '../lib/locations.js';
 
 const FILTERS = {
   invoice: [
@@ -61,6 +62,9 @@ function documentsView(kind, { navigate, params, replaceParams = () => {} }) {
   // has to travel on its own — or an invoice post-dated past the period's
   // end shows up in a list opened from a cell that left it out.
   let ageThrough = age && /^\d{4}-\d{2}-\d{2}$/.test(String(params.through || '')) ? params.through : null;
+  let ageCurrency = age && /^[A-Z]{3}$/.test(String(params.cur || '')) ? params.cur : null;
+  const locations = store.settings.locations ?? [];
+  let locationId = [MAIN_LOCATION, ...locations.map(location => location.id)].includes(params.location) ? params.location : '';
   const isInvoice = kind === 'invoice';
   const title = isInvoice ? 'Invoices' : 'Estimates';
 
@@ -76,6 +80,17 @@ function documentsView(kind, { navigate, params, replaceParams = () => {} }) {
 
   const chipRow = el('div.chip-row', { role: 'group', 'aria-label': 'Filter by status' });
   const ageWrap = el('div');
+  const locationSelect = el('select.select', {
+    'aria-label': 'Billing location',
+    onchange: (event) => {
+      locationId = event.target.value;
+      clearAge();
+      syncHash();
+      renderList();
+    },
+  }, [['', 'All billing locations'], [MAIN_LOCATION, 'Main business profile'],
+    ...locations.map(location => [location.id, location.name])].map(([value, label]) =>
+    el('option', { value, selected: value === locationId }, label)));
 
   function renderChips() {
     clear(chipRow);
@@ -143,6 +158,8 @@ function documentsView(kind, { navigate, params, replaceParams = () => {} }) {
       client: age && ageClient !== null ? ageClient : undefined,
       asof: ageAsOf || undefined,
       through: ageThrough || undefined,
+      location: locationId || undefined,
+      cur: ageCurrency || undefined,
     });
   }
 
@@ -152,6 +169,7 @@ function documentsView(kind, { navigate, params, replaceParams = () => {} }) {
     ageClient = null;
     ageAsOf = null;
     ageThrough = null;
+    ageCurrency = null;
     renderAgeChip();
   }
 
@@ -164,7 +182,7 @@ function documentsView(kind, { navigate, params, replaceParams = () => {} }) {
     // where it is and this is a no-op.
     const restoreFocus = keepFocus(listWrap);
     clear(listWrap);
-    const today = todayISO();
+    const today = billingDate(locations.find(location => location.id === locationId));
     const docs = store.docs().filter((d) => d.kind === kind);
     // The slice is cut exactly as the aging table cut it: open as of the
     // day it was aged, issued by then, and with money in this band on that
@@ -178,10 +196,11 @@ function documentsView(kind, { navigate, params, replaceParams = () => {} }) {
     const issuedBy = ageThrough || agedOn;
     const inBand = (d) => agingParts(d, agedOn).some((p) => p.bucket === age);
     const shown = docs.filter((d) => {
+      if (!matchesBillingLocation(d, locationId) || (ageCurrency && (d.currency || 'USD') !== ageCurrency)) return false;
       if (age && !(isOpenInvoice(d, agedOn) && inBand(d)
         && (!issuedBy || String(d.issueDate || '') <= issuedBy))) return false;
       if (ageClient !== null && (d.clientId || '') !== ageClient) return false;
-      if (!matchesFilter(docStatus(d, today), filter)) return false;
+      if (!matchesFilter(docStatus(d, age ? agedOn : billingDate(d.issuer)), filter)) return false;
       if (!query) return true;
       const client = store.client(d.clientId);
       const hay = `${d.number} ${d.reference || ''} ${client?.name || ''} ${client?.company || ''} ${(d.items || []).map((i) => i.name).join(' ')}`.toLowerCase();
@@ -226,7 +245,7 @@ function documentsView(kind, { navigate, params, replaceParams = () => {} }) {
       // unpaid; anything else about what the invoices came to.
       const v = !isInvoice ? t.total
         : age ? agingParts(d, agedOn).filter((p) => p.bucket === age).reduce((a, p) => a + p.amount, 0)
-        : filter === 'overdue' ? overdueAmount(d, today)
+        : filter === 'overdue' ? overdueAmount(d, billingDate(d.issuer))
         : ['sent', 'writtenOff'].includes(filter) ? t.balance
         : t.total;
       totals[d.currency] = Math.round(((totals[d.currency] || 0) + v) * 100) / 100;
@@ -271,6 +290,7 @@ function documentsView(kind, { navigate, params, replaceParams = () => {} }) {
         }, isInvoice ? ' New invoice' : ' New estimate'))),
     el('div.toolbar', {},
       el('div.search-wrap', { html: icon('search', 17, 1.6) }, searchInput),
+      locations.length ? el('div.select-wrap', {}, locationSelect) : null,
     ),
     chipRow,
     ageWrap,

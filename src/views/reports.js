@@ -13,11 +13,12 @@ import { toast } from '../ui/toast.js';
 import { emptyState, moneyLines, download, keepFocus } from '../ui/bits.js';
 import { store } from '../lib/store.js';
 import { fmtMoney } from '../lib/money.js';
-import { todayISO, yearOf, fmtDate } from '../lib/dates.js';
+import { yearOf, fmtDate } from '../lib/dates.js';
 import {
   PERIOD_KINDS, reportFor, reportYears, reportCsv, summaryLines, periodLabel,
 } from '../lib/reports.js';
 import { AGING_BUCKETS, AGING_KEYS, aging } from '../lib/aging.js';
+import { billingDate, MAIN_LOCATION, matchesBillingLocation } from '../lib/locations.js';
 
 const MONTH_LABELS = Array.from({ length: 12 }, (_, i) => {
   try {
@@ -29,7 +30,11 @@ const MONTH_LABELS = Array.from({ length: 12 }, (_, i) => {
 
 export function reportsView({ params = {}, replaceParams = () => {} } = {}) {
   const root = el('div.view');
-  const today = todayISO();
+  const locations = store.settings.locations ?? [];
+  let locationId = [MAIN_LOCATION, ...locations.map(location => location.id)].includes(params.location) ? params.location : '';
+  const scopedDocs = () => store.docs().filter(doc => matchesBillingLocation(doc, locationId));
+  const locationDay = () => billingDate(locations.find(location => location.id === locationId));
+  let today = locationDay();
 
   // Default to the current year: the period a freelancer is living in — or
   // the period in the address, which is how Back from an aging cell's list
@@ -53,6 +58,7 @@ export function reportsView({ params = {}, replaceParams = () => {} } = {}) {
       year: period.year === Number(yearOf(today)) ? undefined : period.year,
       index: period.kind === 'year' ? undefined : period.index,
       cur: currency || undefined,
+      location: locationId || undefined,
     });
   }
 
@@ -104,11 +110,25 @@ export function reportsView({ params = {}, replaceParams = () => {} } = {}) {
       'aria-label': period.kind === 'quarter' ? 'Quarter' : 'Month',
       onchange: (e) => { period.index = Number(e.target.value); render(); },
     }, parts.map(([value, label]) => el('option', { value, selected: value === period.index }, label)));
+    const locationSelect = el('select.select', {
+      'aria-label': 'Billing location',
+      onchange: event => {
+        const currentYear = period.year === Number(yearOf(today));
+        locationId = event.target.value;
+        today = locationDay();
+        if (currentYear) period.year = Number(yearOf(today));
+        currency = null;
+        render();
+      },
+    }, [['', 'All billing locations'], [MAIN_LOCATION, 'Main business profile'],
+      ...locations.map(location => [location.id, location.name])].map(([value, label]) =>
+      el('option', { value, selected: value === locationId }, label)));
 
     append(controls, [
       kindSeg,
       el('div.rep-selects', {},
         period.kind !== 'year' ? el('div.select-wrap', {}, partSelect) : null,
+        locations.length ? el('div.select-wrap', {}, locationSelect) : null,
         el('div.select-wrap', {}, yearSelect)),
     ]);
   }
@@ -122,7 +142,7 @@ export function reportsView({ params = {}, replaceParams = () => {} } = {}) {
     // version here (buttons and selects only) let fall through.
     const restoreFocus = keepFocus(root);
 
-    const docs = store.docs();
+    const docs = scopedDocs();
     const years = reportYears(docs, today);
     if (!years.includes(String(period.year))) period.year = Number(years[0]);
     renderControls(years);
@@ -256,7 +276,8 @@ export function reportsView({ params = {}, replaceParams = () => {} } = {}) {
       // this table — and was in the list the cell opened, which bounded
       // issue dates only when an as-of date came along.
       const through = issuedThrough !== aged.asOf ? `&through=${issuedThrough}` : '';
-      const href = `#/invoices?f=sent&age=${key}${isTotal ? '' : `&client=${encodeURIComponent(row.id)}`}${asOf}${through}`;
+      const scope = locationId ? `&location=${encodeURIComponent(locationId)}` : '';
+      const href = `#/invoices?f=sent&age=${key}&cur=${encodeURIComponent(currency)}${isTotal ? '' : `&client=${encodeURIComponent(row.id)}`}${asOf}${through}${scope}`;
       return el('td.age-cell', {},
         el('a.age-link', {
           href, 'aria-label': `${text} ${label}, ${isTotal ? ALL : row.name}`,
@@ -384,7 +405,7 @@ export function reportsView({ params = {}, replaceParams = () => {} } = {}) {
   const exportBtn = el('button.btn', {
     html: icon('download', 16, 1.6),
     onclick: () => {
-      const docs = store.docs();
+      const docs = scopedDocs();
       const report = reportFor(docs, store.clients, period, { baseCurrency: baseCurrency() });
       if (!report.currencies.length) {
         toast('Nothing to export in this period', { icon: 'alert' });

@@ -6,8 +6,8 @@ export function toISO(d) {
   return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
 }
 
-export function todayISO() {
-  return toISO(new Date());
+export function todayISO(now = new Date()) {
+  return toISO(now);
 }
 
 export function parseISO(iso) {

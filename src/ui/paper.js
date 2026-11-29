@@ -1,3 +1,4 @@
+import { issuerSettings } from '../lib/locations.js';
 /**
  * The document "paper": one HTML renderer used by the in-app preview, the
  * print output, and the public share page, so a client always sees exactly
@@ -85,6 +86,7 @@ function clientBlock(client, t) {
  */
 export function paperHTML(doc, client, settings, { payLink = null, today = null } = {}) {
   const t = docTotals(doc);
+  settings = issuerSettings(settings, doc.issuer);
   const lang = docLang(doc, client);
   const tr = translator(lang);
   const brand = brandColorOf(settings);
@@ -350,6 +352,7 @@ export function statementHTML(client, docs, settings, { today = null } = {}) {
  */
 export function receiptHTML(payment, doc, client, settings) {
   const t = receiptTotals(payment, doc);
+  settings = issuerSettings(settings, t.issuer ?? doc.issuer);
   const lang = docLang(doc, client);
   const tr = translator(lang);
   const brand = brandColorOf(settings);

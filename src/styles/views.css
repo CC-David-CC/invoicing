@@ -788,6 +788,7 @@ body.route-editor .toast-root {
 
 .rep-selects {
   display: flex;
+  flex-wrap: wrap;
   gap: 8px;
 }
 

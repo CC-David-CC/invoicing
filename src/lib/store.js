@@ -27,6 +27,7 @@ import {
   formatDocNumber, invoiceFromQuote, billingDefaults, termDays, MAX_TERM_DAYS, copyItems,
 } from './doc.js';
 import { refundableTotal, docTaxes, captureReceipt } from './money.js';
+import { billingDate } from './locations.js';
 
 const KV = {
   settings: 'invc:settings:v1',
@@ -1052,7 +1053,7 @@ class Store extends EventTarget {
     const doc = this.doc(id);
     if (!doc || doc.kind !== 'invoice') return null;
     const writeOff = {
-      date: date || todayISO(),
+      date: date || billingDate(doc.issuer),
       // Capped like the reminder history: a year file must not grow without
       // bound because someone pasted an email thread into the box.
       reason: String(reason || '').trim().slice(0, 400),
@@ -1109,7 +1110,7 @@ class Store extends EventTarget {
     const amt = refund ? -magnitude : magnitude;
     // Reserve the receipt number before writing the payment: a failed write
     // may skip a number, but two receipts can never end up sharing one.
-    const paidOn = date || todayISO();
+    const paidOn = date || billingDate(doc.issuer);
     const number = await this.reserveNumber('receipt', paidOn);
     // Edits and deletions can complete while numbering waits. Append to the
     // current document, and recheck refunds if its payments changed meanwhile.
@@ -1273,7 +1274,7 @@ class Store extends EventTarget {
   async recordReminder(docId, { stage, how = 'mail' } = {}) {
     const doc = this.doc(docId);
     if (!doc || doc.kind !== 'invoice') return null;
-    const entry = { id: uid(), date: todayISO(), stage: stage || '', how, at: Date.now() };
+    const entry = { id: uid(), date: billingDate(doc.issuer), stage: stage || '', how, at: Date.now() };
     const list = [...(doc.reminders || []), entry].slice(-50);
     await this.saveDoc({ ...doc, reminders: list });
     return entry;
@@ -1297,7 +1298,7 @@ class Store extends EventTarget {
     if (!list.length) return null;
     const entry = {
       id: uid(),
-      date: todayISO(),
+      date: billingDate(doc.issuer),
       at: Date.now(),
       to: list,
       subject: String(subject || '').slice(0, 200),
@@ -1354,7 +1355,7 @@ class Store extends EventTarget {
       await this.saveDoc({ ...quote, status: 'accepted', invoiceId: existing.id });
       return existing;
     }
-    const issueDate = todayISO();
+    const issueDate = billingDate(quote.issuer);
     const number = await this.reserveNumber('invoice', issueDate);
     const invoice = invoiceFromQuote(quote, {
       id: uid(),
@@ -1371,7 +1372,7 @@ class Store extends EventTarget {
   async duplicateDoc(id) {
     const src = this.doc(id);
     if (!src) return null;
-    const issueDate = todayISO();
+    const issueDate = billingDate(src.issuer);
     const number = await this.reserveNumber(src.kind, issueDate);
     // How far the copy's issue date moved. Its due date is recomputed from
     // the client's terms, so a payment plan left on the source's dates made a
@@ -1529,7 +1530,6 @@ class Store extends EventTarget {
   }
 
   async #draftRecurringDue() {
-    const today = todayISO();
     let created = 0;
     for (const { id } of [...this.recurring]) {
       // The rule as it stands now, not as it stood when the loop began. A
@@ -1541,6 +1541,7 @@ class Store extends EventTarget {
       // copy below put the stale rule back: un-paused, its edit undone, or
       // lifted straight out of the trash it had just been moved to.
       const rule = this.recurring.find((r) => r.id === id);
+      const today = billingDate(rule?.issuer);
       // A completed schedule is as inert as a paused one: a fixed-term
       // engagement that ended must not keep drafting invoices.
       if (!rule || rule.paused || ruleCompleted(rule) || !rule.nextDue || rule.nextDue > today) continue;
@@ -1568,6 +1569,7 @@ class Store extends EventTarget {
             kind: 'invoice',
             number,
             clientId: rule.clientId,
+            ...(rule.issuer ? { issuer: { ...rule.issuer } } : {}),
             issueDate: date,
             dueDate: addDays(date, this.#termsFor(rule.clientId)),
             currency: rule.currency,
