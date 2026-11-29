@@ -168,7 +168,7 @@ export function detailView({ navigate, params }) {
     // Emailing is the natural next step for a document nobody has seen yet,
     // and stays available afterwards for a resend.
     if (status !== 'void') {
-      add('Send by email', 'mail', () => emailDoc(doc), { primary: status === 'draft' });
+      if (!import.meta.env?.PROD) add('Send by email', 'mail', () => emailDoc(doc), { primary: status === 'draft' });
     }
     if (status === 'draft') {
       add('Mark as sent', 'send',
@@ -176,7 +176,7 @@ export function detailView({ navigate, params }) {
     }
     if (isInvoice && ['sent', 'partial', 'overdue'].includes(status)) {
       add('Record payment', 'handCoins', () => openPaymentModal(doc), { primary: status !== 'draft' });
-      add('Send reminder', 'clock', () => remindNow(doc));
+      if (!import.meta.env?.PROD) add('Send reminder', 'clock', () => remindNow(doc));
     }
     // Money can still turn up on an invoice that was given up on, and
     // recording it is what makes the write-off shrink to what was really
@@ -238,7 +238,7 @@ export function detailView({ navigate, params }) {
       add('Copy payment link', 'link', () => copyText(payLink, 'Payment link copied'), { secondary: true });
     }
     if (status !== 'void' && status !== 'draft') {
-      add(doc.shareToken ? 'Update share page' : 'Share online', 'share', () => shareNow(doc), { secondary: true });
+      if (!import.meta.env?.PROD) add(doc.shareToken ? 'Update share page' : 'Share online', 'share', () => shareNow(doc), { secondary: true });
     }
     add('Duplicate', 'copy', () => act(async () => {
       const copy = await store.duplicateDoc(doc.id);
@@ -609,7 +609,7 @@ export function detailView({ navigate, params }) {
         drop,
         // Publishing copies these files to a public URL, which is not what
         // everyone wants from a timesheet: off unless it is asked for.
-        files.length && !store.readOnly
+        files.length && !store.readOnly && !import.meta.env?.PROD
           ? el('label.check-row.attach-share', {}, shareBox,
             el('span', {}, 'Offer these on the public page',
               el('span.field-hint', {}, ' (copies them beside the shared page while it is shared)')))

@@ -24,6 +24,7 @@ const isToken = (value) => /^[a-z0-9]{6,64}$/i.test(String(value ?? ''));
 
 /** The public URL for an already-shared document, or null. */
 export function shareUrl(settings, doc) {
+  if (import.meta.env?.PROD) return null;
   if (!settings.share?.subdomain || !isToken(doc.shareToken)) return null;
   return `https://${settings.share.subdomain}.puter.site/${doc.shareToken}.html`;
 }
@@ -62,6 +63,7 @@ function withDoc(docId, fn) {
  * between (a file attached while a payment's refresh was still copying).
  */
 export function publishDoc(store, doc, payLink) {
+  if (import.meta.env?.PROD) throw Error('Public sharing is unavailable.');
   return withDoc(doc.id, () => publishNow(store, doc.id, payLink));
 }
 
@@ -191,6 +193,7 @@ async function recordShare(store, doc, token) {
  * truthful.
  */
 export async function republishIfShared(store, docId) {
+  if (import.meta.env?.PROD) return;
   // Decided inside the queue, from the document as it stands when this
   // refresh's turn comes: a takedown ahead of it has removed the token.
   await withDoc(docId, async () => {
@@ -207,6 +210,7 @@ export async function republishIfShared(store, docId) {
  * assurance. An already-missing file is fine, that is the desired state.
  */
 export async function unpublishDoc(store, doc) {
+  if (import.meta.env?.PROD) return;
   await withDoc(doc.id, async () => {
     const live = store.doc(doc.id) || doc;
     const token = live.shareToken;

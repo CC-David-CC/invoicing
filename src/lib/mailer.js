@@ -41,6 +41,7 @@ const puterOf = () => (typeof puter !== 'undefined' ? puter : null);
  * offline, where `mailto:` and Copy are still perfectly good answers.
  */
 export function mailerAvailable(getPuter = puterOf) {
+  if (import.meta.env?.PROD) return false;
   const p = getPuter();
   return Boolean(p && p.workers && typeof p.workers.exec === 'function');
 }

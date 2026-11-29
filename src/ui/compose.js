@@ -50,6 +50,7 @@ export async function openCompose(doc, {
   extra = {},
   onSend = null,
 } = {}) {
+  if (import.meta.env?.PROD) return;
   // Whatever the user pressed to get here. Recording the share token below
   // is a save, so the page underneath re-renders while this waits and that
   // control is gone — with focus — by the time the sheet opens. Handing it

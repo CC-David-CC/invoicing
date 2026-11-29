@@ -227,7 +227,7 @@ export function mountShell(appRoot) {
   }
 
   /* Sidebar (desktop) */
-  const isPuterApp = typeof puter !== 'undefined' && puter.env === 'app';
+  const isPuterApp = import.meta.env?.PROD || (typeof puter !== 'undefined' && puter.env === 'app');
   const sidebarNav = el('div.side-nav');
   const sidebarFoot = el('div.side-foot');
   const avatar = el('span.user-avatar', { 'aria-hidden': 'true' });

@@ -26,6 +26,7 @@ import {
 import { fileSize } from '../lib/util.js';
 
 export async function confirmSignOut() {
+  if (import.meta.env?.PROD) return;
   const ok = await confirmDialog({
     title: 'Sign out?',
     message: 'Your data stays safe in your Puter account and is here when you sign back in.',
@@ -860,7 +861,7 @@ export function settingsView({ navigate }) {
       }, ' Export payments as CSV')));
 
   /* ----- Data ----- */
-  const isPuterApp = typeof puter !== 'undefined' && puter.env === 'app';
+  const isPuterApp = import.meta.env?.PROD || (typeof puter !== 'undefined' && puter.env === 'app');
 
   const restoreFile = el('input', {
     type: 'file', accept: 'application/json,.json', hidden: true,
@@ -1038,7 +1039,7 @@ export function settingsView({ navigate }) {
           toast('Backup downloaded', { icon: 'download' });
         },
       }, ' Download backup'),
-      restoreBtn,
+      !import.meta.env?.PROD && restoreBtn,
       restoreFile,
       !isPuterApp && el('button.btn.btn-danger', {
         html: icon('logout', 15, 1.6),
@@ -1050,8 +1051,8 @@ export function settingsView({ navigate }) {
       el('h1.page-title', {}, 'Settings'),
       el('p.page-sub', {}, store.user?.username ? `Signed in as ${store.user.username}` : 'Your workspace'))),
     el('div.settings-grid', {},
-      businessCard, defaultsCard, savedItemsCard, numberingCard, paylinkCard, payInstructionsCard,
-      lateFeeCard, templatesCard, appearanceCard, acctCard, importCard, offlineCard, dataCard)
+      businessCard, defaultsCard, savedItemsCard, numberingCard, !import.meta.env?.PROD && paylinkCard, payInstructionsCard,
+      lateFeeCard, templatesCard, appearanceCard, acctCard, importCard, !import.meta.env?.PROD && offlineCard, dataCard)
   );
 
   // Both of these name the account's currency, which the card above them can

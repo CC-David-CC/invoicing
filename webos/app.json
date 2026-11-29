@@ -1,0 +1,8 @@
+{
+  "id": "invoicing",
+  "name": "Invoicing",
+  "entry": "index.mjs",
+  "extension": ".invoicebook",
+  "schema": "invoicing/1",
+  "scopedStorage": true
+}

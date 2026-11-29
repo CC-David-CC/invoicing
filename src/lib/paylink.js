@@ -14,6 +14,7 @@ import { docTotals } from './money.js';
  * Returns the URL string, or null when no link can be built.
  */
 export function paymentLink(cfg, { amount, currency = 'USD', number = '' } = {}) {
+  if (import.meta.env?.PROD) return null;
   const value = String(cfg?.value || '').trim();
   if (!cfg || cfg.kind === 'none' || !value) return null;
   const amt = (Math.round((Number(amount) || 0) * 100) / 100).toFixed(2);
