@@ -104,6 +104,25 @@ describe('a failed restore with writes still pending', () => {
 });
 
 describe('payments while receipt numbering is pending', () => {
+  it('retains each issued balance across later payments, a refund and reopen', async () => {
+    const store = await freshStore();
+    await store.init();
+    await store.saveDoc(doc({ number: 'INV-0042', currency: 'USD', items: [{ qty: 1, rate: 100 }] }));
+    const first = await store.addPayment('D1', { amount: 40 });
+    const second = await store.addPayment('D1', { amount: 60 });
+    const refund = await store.addPayment('D1', { amount: 15, refund: true });
+    const expected = [first, second, refund].map(p => p.receiptSnapshot);
+    expect(expected).toEqual([
+      { currency: 'USD', invoiceNumber: 'INV-0042', total: 100, paid: 40, balance: 60 },
+      { currency: 'USD', invoiceNumber: 'INV-0042', total: 100, paid: 100, balance: 0 },
+      { currency: 'USD', invoiceNumber: 'INV-0042', total: 100, paid: 85, balance: 15 },
+    ]);
+    await store.deletePayment('D1', first.id);
+    await store.restorePayment('D1', first.id);
+    await store.init();
+    expect(store.doc('D1').payments.map(p => p.receiptSnapshot)).toEqual([expected[1], expected[2], expected[0]]);
+  });
+
   it('keeps both payments when two recordings overlap', async () => {
     const store = await freshStore();
     await store.init();

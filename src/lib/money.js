@@ -285,6 +285,28 @@ export function docTotals(doc) {
   return { subtotal, discount, taxable, tax, taxes, total, deposit, paid, balance, installments };
 }
 
+export function captureReceipt(doc, payments) {
+  const { total, paid, balance } = docTotals({ ...doc, payments });
+  return { total, paid, balance, currency: doc.currency || 'USD', invoiceNumber: String(doc.number ?? '') };
+}
+
+export function validReceiptSnapshot(value) {
+  return value && typeof value.currency === 'string' && /^[A-Z]{3}$/.test(value.currency) &&
+    typeof value.invoiceNumber === 'string' &&
+    [value.total, value.paid, value.balance].every(Number.isFinite) &&
+    value.balance === round2(value.total - value.paid);
+}
+
+/** Older receipts retain their recording order when no issued totals are available. */
+export function receiptTotals(payment, doc) {
+  if (validReceiptSnapshot(payment.receiptSnapshot)) return payment.receiptSnapshot;
+  const payments = doc.payments ?? [];
+  const index = payments.findIndex(entry => entry && (entry === payment ||
+    (payment.id && entry.id === payment.id) || (payment.number && entry.number === payment.number)));
+  const throughPayment = index < 0 ? payments : payments.slice(0, index + 1);
+  return captureReceipt(doc, throughPayment);
+}
+
 /**
  * Converting a foreign-currency figure into the user's own money.
  *

@@ -9,7 +9,7 @@
  * (lib/i18n.js); the renderer just draws strings.
  */
 
-import { fmtMoney, docTotals, lineTotal, isRefund, formatQty } from './money.js';
+import { fmtMoney, docTotals, lineTotal, isRefund, formatQty, receiptTotals } from './money.js';
 import { fmtDateLocale } from './dates.js';
 import { docStatus, dueDateFor } from './doc.js';
 import { docPaymentInstructions } from './paylink.js';
@@ -242,7 +242,7 @@ export function docSpec(doc, client, settings, { today = null, payLink = null } 
 
 /** A receipt for one payment, or a refund receipt for money sent back. */
 export function receiptSpec(payment, doc, client, settings) {
-  const t = docTotals(doc);
+  const t = receiptTotals(payment, doc);
   const lang = docLang(doc, client);
   const tr = translator(lang);
   const refund = isRefund(payment);
@@ -254,17 +254,17 @@ export function receiptSpec(payment, doc, client, settings) {
     party: clientBlock(client, tr(refund ? 'refundedTo' : 'receivedFrom'), tr),
     dates: [
       [tr('date'), pdfDate(payment.date, lang)],
-      [tr('for'), doc.number],
+      [tr('for'), t.invoiceNumber],
     ],
     amount: {
       label: tr(refund ? 'amountRefunded' : 'amountReceived'),
-      value: pdfMoney(Math.abs(Number(payment.amount) || 0), doc.currency),
+      value: pdfMoney(Math.abs(Number(payment.amount) || 0), t.currency),
       sub: lines(payment.method ? `${tr('via')} ${payment.method}` : '', payment.note),
     },
     totals: [
-      { label: tr('invoiceTotal'), value: pdfMoney(t.total, doc.currency) },
-      { label: tr('paidToDate'), value: pdfMoney(t.paid, doc.currency) },
-      { label: tr('balance'), value: pdfMoney(t.balance, doc.currency), strong: true },
+      { label: tr('invoiceTotal'), value: pdfMoney(t.total, t.currency) },
+      { label: tr('paidToDate'), value: pdfMoney(t.paid, t.currency) },
+      { label: tr('balance'), value: pdfMoney(t.balance, t.currency), strong: true },
     ],
   };
 }

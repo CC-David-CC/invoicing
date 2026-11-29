@@ -10,7 +10,7 @@
  */
 
 import { esc, round2 } from '../lib/util.js';
-import { fmtMoney, docTotals, lineTotal, isRefund, formatQty } from '../lib/money.js';
+import { fmtMoney, docTotals, lineTotal, isRefund, formatQty, receiptTotals } from '../lib/money.js';
 import { fmtDateLocale } from '../lib/dates.js';
 import { docStatus, dueDateFor } from '../lib/doc.js';
 import { docPaymentInstructions } from '../lib/paylink.js';
@@ -349,7 +349,7 @@ export function statementHTML(client, docs, settings, { today = null } = {}) {
  * a client reading "-$250.00 refunded" has to do a double take.
  */
 export function receiptHTML(payment, doc, client, settings) {
-  const t = docTotals(doc);
+  const t = receiptTotals(payment, doc);
   const lang = docLang(doc, client);
   const tr = translator(lang);
   const brand = brandColorOf(settings);
@@ -371,18 +371,18 @@ export function receiptHTML(payment, doc, client, settings) {
       <div class="paper-label">${esc(tr('date'))}</div>
       <div>${fmtDateSafe(payment.date, lang)}</div>
       <div class="paper-label">${esc(tr('for'))}</div>
-      <div>${esc(doc.number)}</div>
+      <div>${esc(t.invoiceNumber)}</div>
     </div>
   </div>
   <div class="receipt-amount">
     <div class="paper-label">${esc(tr(refund ? 'amountRefunded' : 'amountReceived'))}</div>
-    <div class="receipt-big">${fmtMoney(Math.abs(Number(payment.amount) || 0), doc.currency)}</div>
+    <div class="receipt-big">${fmtMoney(Math.abs(Number(payment.amount) || 0), t.currency)}</div>
     ${payment.method ? `<div class="paper-sub">${esc(tr('via'))} ${esc(payment.method)}</div>` : ''}
     ${payment.note ? `<div class="paper-sub">${multiline(payment.note)}</div>` : ''}
   </div>
   <div class="paper-totals" style="margin-inline-start:auto">
-    <div class="paper-trow"><span>${esc(tr('invoiceTotal'))}</span><span class="num">${fmtMoney(t.total, doc.currency)}</span></div>
-    <div class="paper-trow"><span>${esc(tr('paidToDate'))}</span><span class="num">${fmtMoney(t.paid, doc.currency)}</span></div>
-    <div class="paper-trow strong"${tint('border-top-color', brand)}><span>${esc(tr('balance'))}</span><span class="num">${fmtMoney(t.balance, doc.currency)}</span></div>
+    <div class="paper-trow"><span>${esc(tr('invoiceTotal'))}</span><span class="num">${fmtMoney(t.total, t.currency)}</span></div>
+    <div class="paper-trow"><span>${esc(tr('paidToDate'))}</span><span class="num">${fmtMoney(t.paid, t.currency)}</span></div>
+    <div class="paper-trow strong"${tint('border-top-color', brand)}><span>${esc(tr('balance'))}</span><span class="num">${fmtMoney(t.balance, t.currency)}</span></div>
   </div>`;
 }

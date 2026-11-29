@@ -31,6 +31,16 @@ const invoice = (over = {}) => ({
   ...over,
 });
 
+it('uses issued receipt totals and currency when the invoice changes', () => {
+  const payment = { number: 'RCT-0001', amount: 40, date: '2026-08-01',
+    receiptSnapshot: { total: 100, paid: 40, balance: 60, currency: 'USD', invoiceNumber: 'INV-0042' } };
+  const revised = invoice({ number: 'INV-0055', currency: 'EUR', payments: [payment, { amount: 60 }] });
+  const receipt = receiptSpec(payment, revised, client, settings);
+  expect(receipt.totals.map(row => row.value)).toEqual(['$100.00', '$40.00', '$60.00']);
+  expect(receipt.dates[1][1]).toBe('INV-0042');
+  expect(receipt.amount.value).toBe('$40.00');
+});
+
 const text = (bytes) => {
   let out = '';
   for (const b of bytes) out += String.fromCharCode(b);

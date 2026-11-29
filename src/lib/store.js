@@ -26,7 +26,7 @@ import {
 import {
   formatDocNumber, invoiceFromQuote, billingDefaults, termDays, MAX_TERM_DAYS, copyItems,
 } from './doc.js';
-import { refundableTotal, docTaxes } from './money.js';
+import { refundableTotal, docTaxes, captureReceipt } from './money.js';
 
 const KV = {
   settings: 'invc:settings:v1',
@@ -1104,7 +1104,7 @@ class Store extends EventTarget {
     const doc = this.doc(docId);
     if (!doc || doc.kind !== 'invoice') return null;
     const magnitude = round2(Math.abs(Number(amount) || 0));
-    if (magnitude <= 0) return null;
+    if (!Number.isFinite(magnitude) || magnitude <= 0) return null;
     if (refund && magnitude > refundableTotal(doc) + 0.005) return null;
     const amt = refund ? -magnitude : magnitude;
     // Reserve the receipt number before writing the payment: a failed write
@@ -1128,7 +1128,9 @@ class Store extends EventTarget {
       ...(Number(fxRate) > 0 ? { fxRate: Number(fxRate) } : {}),
       createdAt: Date.now(),
     };
-    await this.saveDoc({ ...fresh, payments: [...(fresh.payments || []), payment] });
+    const payments = [...(fresh.payments || []), payment];
+    payment.receiptSnapshot = captureReceipt(fresh, payments);
+    await this.saveDoc({ ...fresh, payments });
     return payment;
   }
 

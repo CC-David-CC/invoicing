@@ -1,6 +1,7 @@
 import '../src/styles/index.css';
 import {store,ownsAttachmentPath} from '../src/lib/store.js';
 import {validateBackup} from '../src/lib/backup.js';
+import {validReceiptSnapshot} from '../src/lib/money.js';
 import {initialize,projectFiles} from '../src/lib/workspace.js';
 import {mountShell} from '../src/ui/shell.js';
 import {applyTheme} from '../src/ui/theme.js';
@@ -11,6 +12,10 @@ function references(backup){
     if(!/^\d{4}$/.test(year)||!Array.isArray(list))throw Error('Invalid billing year.');
     for(const d of list){
       if(!d?.id||seen.has(d.id)||!['invoice','quote'].includes(d.kind)||!Array.isArray(d.items)||!Array.isArray(d.payments))throw Error('Invalid billing document.');
+      if(d.trashedPayments!=null&&!Array.isArray(d.trashedPayments))throw Error('Invalid removed payment records.');
+      for(const payment of [...d.payments,...(d.trashedPayments??[])]){
+        if(payment?.receiptSnapshot!==undefined&&!validReceiptSnapshot(payment.receiptSnapshot))throw Error('Invalid issued receipt totals.');
+      }
       seen.add(d.id);
       for(const a of d.attachments||[]){
         if(!ownsAttachmentPath(d.id,a.path))throw Error('Invalid invoice attachment.');
