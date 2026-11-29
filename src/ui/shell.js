@@ -3,7 +3,7 @@ import { icon } from './icons.js';
 import { toast, mountToastRoot } from './toast.js';
 import { confirmDialog, openModal, closeAllModals } from './modal.js';
 import { store } from '../lib/store.js';
-import { todayISO } from '../lib/dates.js';
+import { billingDate } from '../lib/locations.js';
 import { docStatus } from '../lib/doc.js';
 import { wipeSampleData } from '../lib/sample.js';
 import { openOnboarding } from './onboarding.js';
@@ -215,8 +215,8 @@ export function mountShell(appRoot) {
 
   /* Attention badge: overdue invoices. */
   function overdueCount() {
-    const today = todayISO();
-    return store.docs().filter((d) => d.kind === 'invoice' && docStatus(d, today) === 'overdue').length;
+    const now = new Date();
+    return store.docs().filter((d) => d.kind === 'invoice' && docStatus(d, billingDate(d.issuer, now)) === 'overdue').length;
   }
 
   function navBadge(route, count) {

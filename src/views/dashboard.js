@@ -4,10 +4,11 @@ import { store } from '../lib/store.js';
 import { docStatus, isOpenInvoice } from '../lib/doc.js';
 import { docTotals, fmtMoney } from '../lib/money.js';
 import {
-  todayISO, daysBetween, fmtDate, freqLabel, ruleCompleted, remainingOccurrences,
+  daysBetween, fmtDate, freqLabel, ruleCompleted, remainingOccurrences,
 } from '../lib/dates.js';
 import { reminderNote, daysLate } from '../lib/reminders.js';
 import { overdueAmount } from '../lib/aging.js';
+import { billingDate } from '../lib/locations.js';
 import { docRow, emptyState, moneyLines, keepFocus } from '../ui/bits.js';
 
 function sumBy(docs, pick) {
@@ -25,7 +26,8 @@ export function dashboardView({ navigate }) {
   function render() {
     const restoreFocus = keepFocus(root);
     clear(root);
-    const today = todayISO();
+    const now = new Date();
+    const todayFor = doc => billingDate(doc.issuer, now);
     const docs = store.docs();
     const invoices = docs.filter((d) => d.kind === 'invoice');
     const quotes = docs.filter((d) => d.kind === 'quote');
@@ -47,12 +49,17 @@ export function dashboardView({ navigate }) {
       return;
     }
 
-    const open = invoices.filter((d) => isOpenInvoice(d, today));
-    const overdue = open.filter((d) => docStatus(d, today) === 'overdue');
+    const open = invoices.filter((d) => isOpenInvoice(d, todayFor(d)));
+    const overdue = open.filter((d) => docStatus(d, todayFor(d)) === 'overdue');
     const paid30 = invoices.filter((d) => d.status !== 'void')
-      .flatMap((d) => (d.payments || []).map((p) => ({ ...p, currency: d.currency })))
-      .filter((p) => daysBetween(p.date, today) <= 30 && daysBetween(p.date, today) >= 0);
-    const openQuotes = quotes.filter((d) => docStatus(d, today) === 'sent');
+      .flatMap(d => {
+        const today = todayFor(d);
+        return (d.payments || []).filter(payment => {
+          const days = daysBetween(payment.date, today);
+          return days >= 0 && days <= 30;
+        }).map(payment => ({ ...payment, currency: d.currency }));
+      });
+    const openQuotes = quotes.filter((d) => docStatus(d, todayFor(d)) === 'sent');
 
     const paid30Sum = {};
     for (const p of paid30) {
@@ -91,7 +98,7 @@ export function dashboardView({ navigate }) {
         // The money that is actually late: on a payment plan the installment
         // whose date has passed, not the whole balance — the Reports table
         // and the client's statement count it the same way.
-        statTile('Overdue', moneyLines(sumBy(overdue, (d) => overdueAmount(d, today)), zero),
+        statTile('Overdue', moneyLines(sumBy(overdue, (d) => overdueAmount(d, todayFor(d))), zero),
           overdue.length ? `${overdue.length} need${overdue.length === 1 ? 's' : ''} a nudge` : 'Nothing late',
           '#/invoices?f=overdue', overdue.length ? 'bad' : null),
         statTile('Collected, last 30 days', moneyLines(paid30Sum, zero),
@@ -99,7 +106,7 @@ export function dashboardView({ navigate }) {
         statTile('Awaiting answer', moneyLines(sumBy(openQuotes, (d) => docTotals(d).total), zero),
           `${openQuotes.length} estimate${openQuotes.length === 1 ? '' : 's'} out`, '#/quotes?f=sent')),
 
-      attentionCard(today, docs),
+      attentionCard(todayFor, docs),
 
       el('section.card.list-card', {},
         el('div.card-head', {},
@@ -122,9 +129,10 @@ export function dashboardView({ navigate }) {
       el('span.stat-sub', {}, sub));
   }
 
-  function attentionCard(today, docs) {
+  function attentionCard(todayFor, docs) {
     const rows = [];
     for (const d of docs) {
+      const today = todayFor(d);
       const s = docStatus(d, today);
       if (s === 'overdue') {
         // Late against the date the status was derived from — on a payment
@@ -154,7 +162,7 @@ export function dashboardView({ navigate }) {
     for (const r of store.recurring) {
       // A completed schedule drafts nothing, so it is not upcoming news.
       if (r.paused || ruleCompleted(r) || !r.nextDue) continue;
-      const days = daysBetween(today, r.nextDue);
+      const days = daysBetween(todayFor(r), r.nextDue);
       if (days >= 0 && days <= 7) {
         const left = remainingOccurrences(r);
         rows.push(el('a.attn-row', { href: '#/recurring' },
