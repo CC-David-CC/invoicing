@@ -1,0 +1,252 @@
+BEGIN;
+
+-- A manager binds a Time Tracking work project to one Invoicing customer for
+-- a currency. A moved destination retains its Files item and route.
+CREATE TABLE webos_invoice.time_route (
+    route uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    business uuid NOT NULL REFERENCES webos_teams.business,
+    owner_subject text NOT NULL, source_item uuid NOT NULL, work_project text NOT NULL,
+    currency text NOT NULL CHECK(currency ~ '^[A-Z]{3}$'),
+    destination_item uuid NOT NULL, customer text NOT NULL CHECK(customer ~ '^[A-Za-z0-9_-]{1,128}$'),
+    UNIQUE(owner_subject,source_item,work_project,currency),
+    FOREIGN KEY(owner_subject,source_item,work_project) REFERENCES webos_time.record_key,
+    FOREIGN KEY(owner_subject,destination_item) REFERENCES webos_files.item
+);
+
+CREATE TABLE webos_invoice.time_delivery (
+    event uuid PRIMARY KEY REFERENCES webos_time.billing_outbox,
+    route uuid NOT NULL REFERENCES webos_invoice.time_route,
+    owner_subject text NOT NULL, item uuid NOT NULL, ordinal bigint NOT NULL,
+    invoice_id text NOT NULL,
+    FOREIGN KEY(owner_subject,item,ordinal) REFERENCES webos_files.revision
+);
+CREATE INDEX invoice_time_delivery_by_item ON webos_invoice.time_delivery(owner_subject,item,invoice_id);
+CREATE TABLE webos_invoice.time_retry (
+    event uuid PRIMARY KEY REFERENCES webos_time.billing_outbox,
+    reason text NOT NULL, retry_after timestamptz NOT NULL
+);
+ALTER TABLE webos_invoice.time_route ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_invoice.time_delivery ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_invoice.time_retry ENABLE ROW LEVEL SECURITY;
+
+CREATE FUNCTION webos_invoice.route_time(team uuid,src text[],source_revision text,work_id text,
+    dst text[],destination_revision text,client_id text,currency_code text) RETURNS uuid
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE actor text:=webos_teams.document_actor('invoicing','replace'); time_file record; invoice_file record;
+    work_key text:='projects:'||work_id; target webos_invoice.time_route; route_id uuid; invoice_book jsonb;
+BEGIN
+    IF actor IS DISTINCT FROM webos_teams.manager(team) OR NOT webos_files.preview_available('time-tracking') THEN
+        RAISE EXCEPTION 'Time billing requires the project manager' USING ERRCODE='42501';
+    END IF;
+    IF coalesce(work_id,'') !~ '^[A-Za-z0-9_-]{1,128}$' OR coalesce(client_id,'') !~ '^[A-Za-z0-9_-]{1,128}$'
+        OR coalesce(currency_code,'') !~ '^[A-Z]{3}$' THEN
+        RAISE EXCEPTION 'Choose a work project, customer and currency' USING ERRCODE='22023';
+    END IF;
+    PERFORM pg_advisory_xact_lock(4831,0);
+    SELECT * INTO time_file FROM webos_files.file_info(src);
+    SELECT * INTO invoice_file FROM webos_files.file_info(dst);
+    IF time_file.id IS NULL OR time_file.id::text||'.'||time_file.ordinal IS DISTINCT FROM source_revision
+        OR invoice_file.id IS NULL OR invoice_file.id::text||'.'||invoice_file.ordinal IS DISTINCT FROM destination_revision THEN
+        RAISE EXCEPTION 'Reopen the latest accepted projects before connecting billing' USING ERRCODE='WF409';
+    END IF;
+    IF webos_teams.native_key('time-tracking',actor,time_file.id,time_file.ordinal) IS NULL
+        OR webos_teams.native_key('invoicing',actor,invoice_file.id,invoice_file.ordinal) IS NULL
+        OR EXISTS(SELECT FROM webos_teams.working_copy WHERE (worker,item) IN ((actor,time_file.id),(actor,invoice_file.id)))
+        OR EXISTS(SELECT FROM webos_time.approval_book a WHERE (a.owner_subject,a.item)=(actor,time_file.id) AND a.business<>team)
+        OR NOT EXISTS(SELECT FROM webos_time.record_order r WHERE (r.subject,r.item,r.native_key)=(actor,time_file.id,work_key)
+            AND r.since<=time_file.ordinal AND (r.until IS NULL OR r.until>time_file.ordinal)) THEN
+        RAISE EXCEPTION 'Choose the original paired projects for this business' USING ERRCODE='22023';
+    END IF;
+    invoice_book:=webos_invoice.read_native(actor,invoice_file.id,invoice_file.ordinal);
+    IF NOT EXISTS(SELECT FROM jsonb_array_elements(invoice_book#>'{backup,clients}') c
+        WHERE c->>'id'=client_id AND c->>'deletedAt' IS NULL) THEN
+        RAISE EXCEPTION 'Destination customer is unavailable' USING ERRCODE='22023';
+    END IF;
+    PERFORM webos_teams.bind_project(team,src,source_revision,'time-tracking');
+    PERFORM webos_teams.bind_project(team,dst,destination_revision,'invoicing');
+    SELECT * INTO target FROM webos_invoice.time_route r
+    WHERE (r.owner_subject,r.source_item,r.work_project,r.currency)=(actor,time_file.id,work_key,currency_code);
+    IF FOUND THEN
+        IF (target.business,target.destination_item,target.customer) IS DISTINCT FROM (team,invoice_file.id,client_id) THEN
+            RAISE EXCEPTION 'This work and currency already have a billing destination' USING ERRCODE='WF409';
+        END IF;
+        RETURN target.route;
+    END IF;
+    INSERT INTO webos_invoice.time_route(business,owner_subject,source_item,work_project,currency,destination_item,customer)
+    VALUES(team,actor,time_file.id,work_key,currency_code,invoice_file.id,client_id) RETURNING route INTO route_id;
+    RETURN route_id;
+END;
+$$;
+
+CREATE FUNCTION webos_invoice.time_status(team uuid,dst text[]) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE actor text:=webos_teams.document_actor('invoicing','read'); dest record; output jsonb;
+BEGIN
+    IF actor IS DISTINCT FROM webos_teams.manager(team) THEN RAISE EXCEPTION 'Billing manager required' USING ERRCODE='42501'; END IF;
+    SELECT * INTO dest FROM webos_files.file_info(dst);
+    IF dest.id IS NULL THEN RAISE EXCEPTION 'Invoice book unavailable' USING ERRCODE='WF404'; END IF;
+    SELECT coalesce(jsonb_agg(to_jsonb(row) ORDER BY row.route),'[]') INTO output FROM (
+        SELECT r.route,r.customer,split_part(r.work_project,':',2) AS "workProject",r.currency,
+            count(d.event) AS posted,count(o.event_id)-count(d.event) AS pending,
+            min(delay.reason) AS issue,
+            coalesce(jsonb_agg(jsonb_build_object('eventId',d.event,'invoiceId',d.invoice_id,'revision',d.item::text||'.'||d.ordinal))
+                FILTER(WHERE d.event IS NOT NULL),'[]') AS receipts
+        FROM webos_invoice.time_route r
+        LEFT JOIN webos_time.approval_book b ON (b.business,b.owner_subject,b.item)=(r.business,r.owner_subject,r.source_item)
+        LEFT JOIN webos_time.work_event e ON (e.owner_subject,e.item,e.project_key,e.currency)=(b.owner_subject,b.item,r.work_project,r.currency)
+        LEFT JOIN webos_time.billing_outbox o USING(event_id)
+        LEFT JOIN webos_invoice.time_delivery d ON d.event=o.event_id
+        LEFT JOIN webos_invoice.time_retry delay ON delay.event=o.event_id
+        WHERE (r.business,r.owner_subject,r.destination_item)=(team,actor,dest.id)
+        GROUP BY r.route
+    ) row;
+    RETURN output;
+END;
+$$;
+
+CREATE FUNCTION webos_invoice.deliver_time(route_id uuid,edition bigint) RETURNS text
+LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+DECLARE cfg webos_invoice.time_route; path text[]; f record; accepted record; book jsonb; drafted jsonb;
+    work_day date; line_rows jsonb; event_ids uuid[]; invoice_key text; invoice_no text; body bytea; owner_id text;
+    due_days integer; doc_path text[]; prior_route uuid;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    SELECT * INTO STRICT cfg FROM webos_invoice.time_route WHERE route=route_id;
+    owner_id:=webos_teams.manager(cfg.business);
+    IF owner_id<>cfg.owner_subject OR NOT webos_files.preview_available('invoicing')
+        OR NOT webos_files.preview_available('time-tracking') THEN
+        RAISE EXCEPTION 'Billing project owner required' USING ERRCODE='42501';
+    END IF;
+    WITH work AS MATERIALIZED (
+        SELECT e.*,p.sequence AS prior,coalesce(p.amount_cents,0) AS prior_cents,d.event AS prior_event,d.route AS prior_route
+        FROM webos_time.approval_book b JOIN webos_time.work_event e ON (e.owner_subject,e.item)=(b.owner_subject,b.item)
+        JOIN webos_time.billing_outbox o USING(event_id)
+        LEFT JOIN webos_time.work_event p ON (p.owner_subject,p.item,p.entry_key,p.sequence)=(e.owner_subject,e.item,e.entry_key,e.prior_sequence)
+        LEFT JOIN webos_invoice.time_delivery d ON d.event=p.event_id
+        WHERE (b.business,e.owner_subject,e.item,e.project_key,e.currency,e.approved_edition)=
+               (cfg.business,owner_id,cfg.source_item,cfg.work_project,cfg.currency,edition)
+          AND NOT EXISTS(SELECT FROM webos_invoice.time_delivery receipt WHERE receipt.event=e.event_id)
+    )
+    SELECT array_agg(w.event_id ORDER BY w.work_day,w.entry_key),max(w.work_day),
+        jsonb_agg(jsonb_build_object('id','work-'||w.event_id,'name',
+            concat_ws(' ',CASE WHEN w.sequence=1 THEN 'Approved work' ELSE 'Adjustment for approved work' END,
+                to_char(w.work_day,'YYYY-MM-DD'),'('||w.billable_seconds||' billable seconds)'),
+            'qty',1,'rate',(w.amount_cents-w.prior_cents)::numeric/100)
+            ORDER BY w.work_day,w.entry_key), min(w.prior_route::text) FILTER(WHERE w.prior IS NOT NULL AND w.prior_route<>route_id)::uuid
+    INTO event_ids,work_day,line_rows,prior_route FROM work w
+    HAVING coalesce(bool_and(w.prior IS NULL OR w.prior_event IS NOT NULL),false);
+    IF prior_route IS NOT NULL THEN
+        RAISE EXCEPTION 'An adjustment must use the original billing route' USING ERRCODE='WF409';
+    END IF;
+    IF event_ids IS NULL THEN
+        SELECT d.item::text||'.'||d.ordinal INTO invoice_key
+        FROM webos_invoice.time_delivery d JOIN webos_time.work_event e ON e.event_id=d.event
+        WHERE d.route=route_id AND e.approved_edition=edition LIMIT 1;
+        RETURN invoice_key;
+    END IF;
+    -- Resolve the live location rather than preserving a name from setup.
+    WITH RECURSIVE names(id,parent,path) AS (
+        SELECT l.id,l.parent,ARRAY[l.name] FROM webos_files.location l WHERE (l.subject,l.id)=(owner_id,cfg.destination_item)
+        UNION ALL SELECT l.id,l.parent,l.name||p.path FROM webos_files.location l JOIN names p ON p.parent=l.id WHERE l.subject=owner_id
+    ) SELECT names.path INTO path FROM names WHERE parent IS NULL;
+    IF path IS NULL OR lower(path[cardinality(path)]) NOT LIKE '%.invoicebook' THEN
+        RAISE EXCEPTION 'The routed invoice book is unavailable' USING ERRCODE='WF404';
+    END IF;
+    SELECT * INTO f FROM webos_files.file_info(path);
+    IF f.id IS DISTINCT FROM cfg.destination_item THEN RAISE EXCEPTION 'The routed invoice book changed' USING ERRCODE='WF409'; END IF;
+    book:=webos_invoice.read_native(owner_id,f.id,f.ordinal);
+    IF NOT EXISTS(SELECT FROM jsonb_array_elements(book#>'{backup,clients}') c WHERE c->>'id'=cfg.customer
+        AND c->>'deletedAt' IS NULL) THEN RAISE EXCEPTION 'The routed billing customer is unavailable' USING ERRCODE='WF409'; END IF;
+    PERFORM webos_invoice.minor_units(a->'rate',cfg.currency) FROM jsonb_array_elements(line_rows) a;
+    invoice_key:='work-'||event_ids[1];
+    invoice_no:='TIME-'||upper(replace(event_ids[1]::text,'-',''));
+    IF EXISTS(SELECT FROM webos_invoice.documents(book) x WHERE x.body->>'id'=invoice_key OR x.body->>'number'=invoice_no) THEN
+        RAISE EXCEPTION 'A draft already uses this time billing identity' USING ERRCODE='WF409';
+    END IF;
+    due_days:=least(3650,greatest(0,coalesce((book#>>'{backup,settings,paymentTermsDays}')::integer,14)));
+    drafted:=jsonb_build_object('id',invoice_key,'kind','invoice','status','draft','number',invoice_no,'clientId',cfg.customer,
+        'currency',cfg.currency,'issueDate',to_char(work_day,'YYYY-MM-DD'),'dueDate',to_char(work_day+due_days,'YYYY-MM-DD'),
+        'items',line_rows,'taxes','[]'::jsonb,'taxInclusive',false,'discountType','none','discountValue',0,
+        'payments','[]'::jsonb,'reference','Approved work revision '||cfg.source_item::text||'.'||edition);
+    doc_path:=ARRAY['backup','docs',extract(year FROM work_day)::integer::text];
+    book:=jsonb_set(book,doc_path,coalesce(book#>doc_path,'[]')||jsonb_build_array(drafted));
+    body:=convert_to(book::text,'UTF8');
+    SELECT * INTO STRICT accepted FROM webos_files.accept_file(path,f.digest,body,encode(sha256(body),'hex'),f.id::text||'.'||f.ordinal);
+    INSERT INTO webos_invoice.time_delivery(event,route,owner_subject,item,ordinal,invoice_id)
+    SELECT event_id,route_id,owner_id,accepted.id,accepted.ordinal,invoice_key FROM unnest(event_ids) events(event_id);
+    DELETE FROM webos_invoice.time_retry WHERE event=ANY(event_ids);
+    RETURN accepted.id::text||'.'||accepted.ordinal;
+END;
+$$;
+
+-- Reopening or copying never posts work. The event receipt and destination
+-- Files edition share one transaction, so a lost reply is safe to retry.
+CREATE FUNCTION webos_invoice.advance_time() RETURNS double precision
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE actor text:=webos_files.actor_for('read'); selected record; failure text; accepted text;
+BEGIN
+    IF NOT webos_files.preview_available('invoicing') OR NOT webos_files.preview_available('time-tracking') THEN RETURN NULL; END IF;
+    SELECT r.route,e.approved_edition,e.event_id,w.retry_after INTO selected
+    FROM webos_invoice.time_route r JOIN webos_teams.member m ON (m.business,m.subject,m.role)=(r.business,r.owner_subject,'manager')
+    JOIN webos_teams.enrolled enabled ON enabled.subject=m.subject
+    JOIN webos_time.approval_book b ON (b.business,b.owner_subject,b.item)=(r.business,r.owner_subject,r.source_item)
+    JOIN webos_time.work_event e ON (e.owner_subject,e.item,e.project_key,e.currency)=(b.owner_subject,b.item,r.work_project,r.currency)
+    JOIN webos_time.billing_outbox o USING(event_id)
+    LEFT JOIN webos_invoice.time_retry w ON w.event=o.event_id
+    WHERE r.owner_subject=actor AND NOT EXISTS(SELECT FROM webos_invoice.time_delivery d WHERE d.event=e.event_id)
+        AND NOT EXISTS(
+            SELECT FROM webos_time.work_event curr JOIN webos_time.work_event prior
+              ON (prior.owner_subject,prior.item,prior.entry_key,prior.sequence)=(curr.owner_subject,curr.item,curr.entry_key,curr.prior_sequence)
+            WHERE (curr.owner_subject,curr.item,curr.project_key,curr.currency,curr.approved_edition)=
+                  (e.owner_subject,e.item,e.project_key,e.currency,e.approved_edition)
+              AND NOT EXISTS(SELECT FROM webos_invoice.time_delivery d WHERE d.event=prior.event_id))
+    ORDER BY w.retry_after NULLS FIRST,e.approved_edition,e.work_day,e.event_id LIMIT 1;
+    IF NOT FOUND THEN RETURN NULL; END IF;
+    IF selected.retry_after>clock_timestamp() THEN RETURN greatest(0,extract(epoch FROM selected.retry_after-clock_timestamp())); END IF;
+    BEGIN
+        accepted:=webos_invoice.deliver_time(selected.route,selected.approved_edition);
+        IF accepted IS NULL THEN RAISE EXCEPTION 'Prior approval must be delivered first' USING ERRCODE='WF409'; END IF;
+    EXCEPTION WHEN SQLSTATE 'WF409' OR SQLSTATE 'WF404' OR SQLSTATE '22023' OR SQLSTATE '53100' THEN
+        GET STACKED DIAGNOSTICS failure=MESSAGE_TEXT;
+        INSERT INTO webos_invoice.time_retry VALUES(selected.event_id,left(failure,300),clock_timestamp()+interval '15 seconds')
+            ON CONFLICT(event) DO UPDATE SET reason=excluded.reason,retry_after=excluded.retry_after;
+    END;
+    RETURN 0;
+END;
+$$;
+
+-- Once received, managed lines carry those exact deltas on that accepted
+-- origin. Ordinary manual lines and notes can still be added to the invoice.
+CREATE FUNCTION webos_invoice.keep_billed_work() RETURNS trigger
+LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+DECLARE route_owner text:=NEW.subject; destination uuid:=NEW.id; doc jsonb;
+BEGIN
+    IF NEW.codec IS DISTINCT FROM 'invoicing/1-json-1' OR NOT EXISTS(
+        SELECT FROM webos_invoice.time_delivery d WHERE (d.owner_subject,d.item)=(route_owner,destination)) THEN RETURN NEW; END IF;
+    doc:=webos_invoice.read_native(route_owner,destination,NEW.ordinal);
+    IF EXISTS(SELECT FROM webos_invoice.time_delivery d JOIN webos_invoice.time_route r USING(route)
+        JOIN webos_time.work_event e ON e.event_id=d.event
+        LEFT JOIN webos_time.work_event prior
+          ON (prior.owner_subject,prior.item,prior.entry_key,prior.sequence)=(e.owner_subject,e.item,e.entry_key,e.prior_sequence)
+        WHERE (d.owner_subject,d.item)=(route_owner,destination) AND NOT EXISTS(
+          SELECT FROM webos_invoice.documents(doc) f CROSS JOIN LATERAL jsonb_array_elements(f.body->'items') l
+          WHERE f.body->>'id'=d.invoice_id AND f.body->>'clientId'=r.customer AND f.body->>'currency'=r.currency
+            AND f.body->>'deletedAt' IS NULL AND coalesce(f.body->>'discountType','none')='none'
+            AND f.body->>'status'<>'void' AND l->>'id'='work-'||d.event
+            AND (l->>'qty')::numeric=1 AND (l->>'rate')::numeric*100=e.amount_cents-coalesce(prior.amount_cents,0)
+            AND ((l->'taxes')='[]' OR ((l->'taxes') IS NULL AND f.body->'taxes'='[]'))
+            AND 1=(SELECT count(*) FROM jsonb_array_elements(f.body->'items') x WHERE x->>'id'=l->>'id')
+        )) THEN
+        RAISE EXCEPTION 'Approved work requires a linked Time Tracking correction' USING ERRCODE='WF409';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+CREATE TRIGGER z_invoice_keep_billed_work AFTER INSERT ON webos_files.revision
+    FOR EACH ROW EXECUTE FUNCTION webos_invoice.keep_billed_work();
+
+REVOKE ALL ON ALL FUNCTIONS IN SCHEMA webos_invoice FROM PUBLIC;
+GRANT USAGE ON SCHEMA webos_invoice TO :"files_role";
+GRANT EXECUTE ON FUNCTION webos_invoice.route_time(uuid,text[],text,text,text[],text,text,text),
+    webos_invoice.time_status(uuid,text[]),webos_invoice.advance_time() TO :"files_role";
+COMMIT;
