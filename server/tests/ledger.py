@@ -10,7 +10,7 @@ from uuid import uuid4
 import psycopg
 
 
-def replay(database, grocery, accounting):
+def replay(database, grocery, accounting, *, catalog=False):
     if not database.startswith('webos_qa_invoice_ledger'):
         raise ValueError('The rehearsal needs an isolated invoice database')
     checks=[]
@@ -51,11 +51,29 @@ def replay(database, grocery, accounting):
         def ref(info):
             return f'{info[0]}.{info[1]}'
 
+        ids = {}
+        accounting = deepcopy(accounting)
+
+        def project(name):
+            return ids.setdefault(name, uuid4())
+
+        def schema(name):
+            return 'webos_accounting' if name.endswith('.accountingbook') else 'webos_invoice'
+
+        def fields(row):
+            item, title, revision, digest, size = row[:5]
+            return item, int(revision.rsplit('.', 1)[1]), digest, size, True
+
         def latest(name):
+            if catalog:
+                return fields(sql(f'SELECT * FROM {schema(name)}.open_project(%s,NULL)', (project(name),)).fetchone())
             return sql('SELECT * FROM webos_files.file_info(%s)',([name],)).fetchone()
 
         def save(name, doc, prior=None):
             data=json.dumps(doc,ensure_ascii=False).encode()
+            if catalog:
+                return fields(sql(f'SELECT * FROM {schema(name)}.save_project(%s,%s,%s,%s)',
+                                  (project(name),name,ref(prior) if prior else None,data)).fetchone())
             return sql('SELECT * FROM webos_files.accept_transfer(%s,%s,%s,%s,%s)',
                        ([name],prior[2] if prior else None,data,sha256(data).hexdigest(),ref(prior) if prior else None)).fetchone()
 
@@ -92,11 +110,38 @@ def replay(database, grocery, accounting):
         start['backup']['docs']['2026']=[historical,dict(issued,status='draft')]
 
         def commands():
+            if catalog:
+                return sql('SELECT webos_invoice.catalog_ledger_status(%s,%s)',(team,project(inv))).fetchone()[0][0]['receipts']
             return sql('SELECT webos_invoice.ledger_status(%s,%s)',(team,[inv])).fetchone()[0][0]['receipts']
 
         def config(source, ledger, name=inv, currency='USD'):
+            if catalog:
+                return sql('SELECT webos_invoice.route_catalog_ledger(%s,NULL,%s,%s,NULL,%s,%s,%s,%s,%s,%s)',
+                    (team,project(name),ref(source),project(dest),ref(ledger),destination_book,currency,
+                     json.dumps(mapping),'Hedgerow Checking')).fetchone()[0]
             return sql('SELECT webos_invoice.route_ledger(%s,%s,%s,%s,%s,%s,%s,%s,%s)',
                 (team,[name],ref(source),[dest],ref(ledger),destination_book,currency,json.dumps(mapping),'Hedgerow Checking')).fetchone()[0]
+
+        def share(row):
+            if catalog:
+                return sql("SELECT webos_teams.share_app_document('invoicing',%s,%s,%s,%s,'edit')",
+                           (team,project(inv),ref(row),worker[0])).fetchone()[0]
+            return sql("SELECT webos_teams.share_document('invoicing',%s,%s,%s,%s,'edit')",
+                       (team,[inv],ref(row),worker[0])).fetchone()[0]
+
+        def take(shared,name):
+            if catalog:
+                ids[name]=sql("SELECT webos_teams.take_app_document('invoicing',%s,%s,%s,%s)",
+                              (team,shared,name,uuid4())).fetchone()[0]
+            else:
+                sql("SELECT webos_teams.take_document('invoicing',%s,%s,%s,%s)",(team,shared,name,uuid4()))
+
+        def submit(shared,name,row,expected):
+            if catalog:
+                return sql("SELECT webos_teams.submit_app_document('invoicing',%s,%s,%s,%s,%s)",
+                           (team,shared,project(name),ref(row),expected)).fetchone()[0]
+            return sql("SELECT webos_teams.submit_document('invoicing',%s,%s,%s,%s,%s)",
+                       (team,shared,[name],ref(row),expected)).fetchone()[0]
 
         def advance():
             return sql('SELECT webos_accounting.advance()').fetchone()[0]
@@ -117,6 +162,15 @@ def replay(database, grocery, accounting):
             target=save(dest,accounting)
             check('Accounting accepts normalized project bytes through Files',target[4] is True)
             reject('Currency mismatch does not attach Accounting','22023',lambda:config(base,target,currency='GBP'))
+            if catalog:
+                reject('Accounting cannot open a known invoice book project ID','WF404',lambda:sql(
+                       'SELECT * FROM webos_accounting.open_project(%s,NULL)',(project(inv),)))
+                edited=deepcopy(start)
+                edited['backup']['docs']['2026'][1]['notes']='Reviewed the catalog draft.'
+                newer=save(inv,edited,base)
+                check('Catalog edits have their own accepted revision',ref(newer)!=ref(base))
+                reject('An older catalog invoice cannot establish a route','WF409',lambda:config(base,target))
+                base=newer
             route=config(base,target)
             check('Route setup retries to the same identity',config(base,target)==route)
             check('The old issued invoice and the draft post nothing on connection',commands()==[] and advance() is None)
@@ -147,27 +201,29 @@ def replay(database, grocery, accounting):
             checking['backup']['settings']['locations']=[{'id':'invalid','name':'Office','address':'Fixture','taxId':'',
                                                              'currency':'GBP','timeZone':'Europe/Typo'}]
             reject('Server refuses an invalid location even without a route','22023',lambda:save('Bad issuer.invoicebook',checking))
-            sql("SELECT webos_teams.share_document('invoicing',%s,%s,%s,%s,'edit')",(team,[inv],ref(paid),worker[0]))
+            share(paid)
             check('Closed period prevents all three journals without losing their source',advance()==0
                   and latest(dest)[:3]==target[:3] and commands()[0]['issue']=='Destination period is closed')
         with session(worker):
             reject('Worker cannot inspect manager delivery receipts','42501',commands)
-            project=sql("SELECT project FROM webos_teams.documents('invoicing') WHERE business=%s",(team,)).fetchone()[0]
-            sql("SELECT webos_teams.take_document('invoicing',%s,%s,%s,%s)",(team,project,'Worker.invoicebook',uuid4()))
+            query = ('SELECT project,catalog FROM webos_teams.document_sources(%s) WHERE business=%s')
+            shared, is_catalog = sql(query,('invoicing',team)).fetchone()
+            assert is_catalog == catalog
+            take(shared,'Worker.invoicebook')
             own=latest('Worker.invoicebook')
             allowed=deepcopy(paid_twice)
             allowed['backup']['docs']['2026'][1]['notes']='Receiving clerk checked the paperwork.'
             newcopy=save('Worker.invoicebook',allowed,own)
-            worker_edition=sql("SELECT webos_teams.submit_document('invoicing',%s,%s,%s,%s,%s)",
-                               (team,project,['Worker.invoicebook'],ref(newcopy),ref(paid))).fetchone()[0]
+            worker_edition=submit(shared,'Worker.invoicebook',newcopy,ref(paid))
             check('Granted worker can submit a note without creating a financial event',worker_edition!=ref(paid))
             attempted=deepcopy(allowed)
             attempted['backup']['docs']['2026'][1]['payments'].append(receipt(3,10,106,'2026-11-12','WORKER-RECEIPT'))
             altered=save('Worker.invoicebook',attempted,newcopy)
-            reject('Granted worker cannot create a financial posting for the manager','42501',lambda:sql(
-                "SELECT webos_teams.submit_document('invoicing',%s,%s,%s,%s,%s)",
-                (team,project,['Worker.invoicebook'],ref(altered),worker_edition)))
+            reject('Granted worker cannot create a financial posting for the manager','42501',
+                   lambda:submit(shared,'Worker.invoicebook',altered,worker_edition))
         with session(outside):
+            if catalog:
+                reject('Another signed-in account cannot open a known invoice book ID','WF404',lambda:latest(inv))
             reject('Another signed-in manager cannot see the business ledger status','42501',commands)
         with session(manager):
             check('Granted note left exactly the same three pending events',len(commands())==3)
@@ -232,5 +288,8 @@ def replay(database, grocery, accounting):
                         discountType='percent',discountValue=10)
             check('Decimal VAT with discount '+('including tax' if inclusive else 'plus tax'),
                 sql('SELECT * FROM webos_invoice.amounts(%s::jsonb)',(json.dumps(sample),)).fetchone()==expected)
+        if catalog:
+            check('No managed book has a named Files location',sql(
+                'SELECT count(*) FROM webos_files.location WHERE id=ANY(%s)',(list(ids.values()),)).fetchone()==(0,))
         db.rollback()
-    return {'count':len(checks),'checks':checks}
+    return {'catalog':catalog,'count':len(checks),'checks':checks}

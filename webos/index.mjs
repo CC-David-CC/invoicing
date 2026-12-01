@@ -1,5 +1,23 @@
-import {mountBinaryStudio} from './binary-studio.mjs';
+import {createAppProjectStore,mountBinaryStudio} from './binary-studio.mjs';
 import manifest from './app.json' with {type:'json'};
+
+const maxBytes=32*1024*1024;
+const projectStore=createAppProjectStore({resource:manifest.id,name:manifest.name,maxBytes});
+const accountingStore=createAppProjectStore({resource:'accounting',name:'Accounting',maxBytes});
+const bookSelector=({path,project})=>project ? {project} : {path};
+
+async function readNamed(files,path,signal) {
+  const file=await files.read(path,{signal});
+  const info=await files.version(path,{signal});
+  if (info.sha256!==file.sha256 || !info.acceptedRevision) throw Error('Reopen the latest saved project.');
+  return {path,revision:info.acceptedRevision,document:JSON.parse(new TextDecoder().decode(file.data))};
+}
+
+async function readProject(store,files,project,revision=null) {
+  const accepted=await store.open(files,project,revision);
+  return {project,title:accepted.title,revision:accepted.acceptedRevision,
+    document:JSON.parse(new TextDecoder().decode(accepted.data))};
+}
 
 function element(tag,text) {
   const node=document.createElement(tag);
@@ -24,12 +42,6 @@ function installBilling(view,host,context,signal) {
   const launch=button('Time billing',open);
   view.element.querySelector('.binary-studio-tools').append(launch);
   const request=(operation,fields={})=>context.files.request(operation,{resource:manifest.id,...fields});
-  async function accepted(path) {
-    const file=await context.files.read(path,{signal});
-    const info=await context.files.version(path,{signal});
-    if (info.sha256!==file.sha256 || !info.acceptedRevision) throw Error('Reopen the latest saved project.');
-    return {path,revision:info.acceptedRevision,document:JSON.parse(new TextDecoder().decode(file.data))};
-  }
 
   function open() {
     if (view.element.querySelector('.invoice-time-billing')) return;
@@ -45,7 +57,7 @@ function installBilling(view,host,context,signal) {
     const choose=button('Choose timesheet',()=>run(async()=>{
       const picked=await host.storage.pickWorkspaceFile({extensions:['.timesheet'],signal});
       if (!picked) return;
-      source=await accepted(String(picked).replace(/^\//,''));
+      source=await readNamed(context.files,String(picked).replace(/^\//,''),signal);
       const backup=source.document.backup;
       work.replaceChildren(...backup.projects.filter(row=>!row.archived).map(row=>new Option(row.name,row.id)));
       currency.value=backup.settings.currency||'USD';
@@ -53,12 +65,13 @@ function installBilling(view,host,context,signal) {
     }));
     const connect=button('Connect billing',()=>run(async()=>{
       const binding=view.inspect();
-      if (binding.dirty || binding.path!==destination.path || binding.acceptedRevision!==destination.revision) {
+      if (binding.dirty || (binding.project??null)!==(destination.project??null) ||
+          (binding.path??null)!==(destination.path??null) || binding.acceptedRevision!==destination.revision) {
         throw Error('Save and reopen the current invoice book before connecting billing.');
       }
       const value=currency.value.trim().toUpperCase();
       if (!/^[A-Z]{3}$/.test(value)) throw Error('Enter a three-letter billing currency.');
-      await request('route-time',{business:business.value,path:destination.path,revision:destination.revision,
+      await request('route-time',{business:business.value,...bookSelector(destination),revision:destination.revision,
         sourcePath:source.path,sourceRevision:source.revision,workProject:work.value,customer:customer.value,currency:value});
       await refreshStatus();
     }));
@@ -79,7 +92,7 @@ function installBilling(view,host,context,signal) {
       connect.disabled=blocked || !source || !work.value || !customer.value;
     }
     async function refreshStatus() {
-      const result=await request('time-status',{business:business.value,path:destination.path});
+      const result=await request('time-status',{business:business.value,...bookSelector(destination)});
       const routes=result.routes;
       receipts.replaceChildren();
       for (const route of routes) {
@@ -121,13 +134,15 @@ function installBilling(view,host,context,signal) {
     dialog.showModal();
     void run(async()=>{
       const binding=view.inspect();
-      if (binding.dirty || !binding.path || !binding.acceptedRevision) throw Error('Save and reopen the accepted invoice book first.');
+      if (binding.dirty || !(binding.path||binding.project) || !binding.acceptedRevision) throw Error('Save and reopen the accepted invoice book first.');
       const {businesses}=await request('team-list');
       business.append(...businesses.filter(row=>row.role==='manager').map(row=>new Option(row.name,row.id)));
       if (!business.value) throw Error('A business manager can configure time billing.');
-      destination=await accepted(binding.path);
+      destination=binding.project
+        ? await readProject(projectStore,context.files,binding.project)
+        : await readNamed(context.files,binding.path,signal);
       if (destination.revision!==binding.acceptedRevision) {
-        // Receipts remain visible for a route whose delivery advanced Files.
+        // A delivery may have advanced the book after this editor opened.
         await refreshStatus();
         return;
       }
@@ -157,6 +172,10 @@ function installLedger(view,host,context,signal) {
     dialog.setAttribute('aria-label','Accounting posting');
     dialog.style.cssText='max-width:90vw;max-height:85dvh;overflow:auto';
     const business=element('select'),books=element('select'),domain=element('input'),confirmed=element('input');
+    const projects=element('select');
+    const projectRevisions=new Map();
+    projects.add(new Option('Choose project',''));
+    let nextProject=null;
     const status=element('p'),fileName=element('p'),receipts=element('ul');
     domain.maxLength=120;
     confirmed.type='checkbox';
@@ -167,28 +186,21 @@ function installLedger(view,host,context,signal) {
     const choose=button('Choose Accounting file',()=>run(async()=>{
       const selected=await host.storage.pickWorkspaceFile({extensions:['.accountingbook'],signal});
       if (!selected) return;
-      const path=String(selected).replace(/^\//,'');
-      const file=await context.files.read(path,{signal});
-      const version=await context.files.version(path,{signal});
-      if (file.sha256!==version.sha256 || !version.acceptedRevision) throw Error('Reopen the latest Accounting project.');
-      target={path,revision:version.acceptedRevision};
-      const doc=JSON.parse(new TextDecoder().decode(file.data));
-      ledgers=[{id:doc.location?.id??'@primary',name:doc.location?.name??'Primary book',doc},
-        ...(doc.books??[]).map(b=>({id:b.profile.id,name:b.profile.name,doc:b.document}))];
-      books.replaceChildren(...ledgers.map(book=>new Option(
-        book.name+' · '+(book.doc.backup.settings.currency||'USD'),book.id)));
-      fileName.textContent=target.path;
-      confirmed.checked=false;
-      fillAccounts();
+      projects.value='';
+      setTarget(null);
+      setTarget(await readNamed(context.files,String(selected).replace(/^\//,''),signal));
     }));
+    const more=button('More Accounting projects',()=>run(()=>loadProjects(nextProject)));
     const connect=button('Connect Accounting',()=>run(async()=>{
       const current=view.inspect();
-      if (!binding || current.dirty || current.path!==binding.path || current.acceptedRevision!==binding.acceptedRevision)
+      if (!binding || current.dirty || current.path!==binding.path || current.project!==binding.project ||
+          current.acceptedRevision!==binding.acceptedRevision)
         throw Error('Save and reopen the current invoice book before connecting Accounting.');
       const selected=ledgers.find(b=>b.id===books.value);
       const accounts=Object.fromEntries([...fields].map(([key,select])=>[key,select.value]));
-      await request('ledger-route',{business:business.value,path:binding.path,revision:binding.acceptedRevision,
-        destination:target.path,destinationRevision:target.revision,destinationBook:selected.id,
+      const destination=target.project ? {destinationProject:target.project} : {destination:target.path};
+      await request('ledger-route',{business:business.value,...bookSelector(binding),revision:binding.acceptedRevision,
+        ...destination,destinationRevision:target.revision,destinationBook:selected.id,
         currency:selected.doc.backup.settings.currency||'USD',accounts,referenceDomain:domain.value.trim()||null});
       await refresh();
     }));
@@ -196,7 +208,7 @@ function installLedger(view,host,context,signal) {
     const close=button('Close',()=>dialog.close());
     const controls=element('p');
     controls.append(connect,' ',refreshButton,' ',close);
-    dialog.append(element('h2','Accounting posting'),label('Business',business),fileName,choose,
+    dialog.append(element('h2','Accounting posting'),label('Business',business),label('Saved Accounting project',projects),more,choose,fileName,
       label('Destination book',books));
     for (const [key,text] of kinds) {
       const row=element('p');
@@ -209,6 +221,26 @@ function installLedger(view,host,context,signal) {
       element('p','New invoice issues and receipts post automatically. Use the same bank reference domain across apps that share the settlement account.'),
       status,receipts,controls);
 
+    async function loadProjects(after) {
+      const page=await accountingStore.list(context.files,after);
+      for (const project of page.projects) {
+        projectRevisions.set(project.id,project.acceptedRevision);
+        projects.add(new Option(project.title,project.id));
+      }
+      nextProject=page.next;
+    }
+
+    function setTarget(saved) {
+      target=saved;
+      const doc=saved?.document;
+      ledgers=doc ? [{id:doc.location?.id??'@primary',name:doc.location?.name??'Primary book',doc},
+        ...(doc.books??[]).map(b=>({id:b.profile.id,name:b.profile.name,doc:b.document}))] : [];
+      books.replaceChildren(...ledgers.map(book=>new Option(
+        book.name+' · '+(book.doc.backup.settings.currency||'USD'),book.id)));
+      fileName.textContent=saved?.title??saved?.path??'';
+      fillAccounts();
+    }
+
     function fillAccounts() {
       const rows=ledgers.find(b=>b.id===books.value)?.doc.backup.collections.accounts??[];
       for (const [key,,types] of kinds) fields.get(key).replaceChildren(new Option('Choose account',''),
@@ -219,13 +251,16 @@ function installLedger(view,host,context,signal) {
     function update() {
       const unavailable=busy||!binding||!business.value;
       choose.disabled=unavailable;
+      projects.disabled=unavailable||!projectRevisions.size;
+      more.hidden=!nextProject;
+      more.disabled=unavailable;
       refreshButton.disabled=unavailable;
       books.disabled=unavailable||!target;
       connect.disabled=books.disabled||!confirmed.checked||[...fields.values()].some(select=>!select.value);
       for (const select of fields.values()) select.disabled=books.disabled;
     }
     async function refresh() {
-      const {routes}=await request('ledger-status',{business:business.value,path:binding.path});
+      const {routes}=await request('ledger-status',{business:business.value,...bookSelector(binding)});
       const rows=routes.flatMap(route=>route.receipts);
       const delivered=rows.filter(row=>row.revision).length;
       status.textContent=routes.length
@@ -245,6 +280,11 @@ function installLedger(view,host,context,signal) {
       } finally { busy=false;update(); }
     }
     business.onchange=()=>{if (binding) void run(refresh);};
+    projects.onchange=()=>void run(async()=>{
+      const id=projects.value;
+      setTarget(null);
+      if (id) setTarget(await readProject(accountingStore,context.files,id,projectRevisions.get(id)));
+    });
     books.onchange=fillAccounts;
     confirmed.onchange=update;
     for (const field of fields.values()) field.onchange=update;
@@ -259,12 +299,14 @@ function installLedger(view,host,context,signal) {
     dialog.showModal();
     void run(async()=>{
       const current=view.inspect();
-      if (current.dirty || !current.path || !current.acceptedRevision) throw Error('Save and reopen the invoice book first.');
+      if (current.dirty || !(current.path||current.project) || !current.acceptedRevision) throw Error('Save and reopen the invoice book first.');
       const {businesses}=await request('team-list',{});
       business.append(...businesses.filter(row=>row.role==='manager').map(row=>new Option(row.name,row.id)));
       if (!business.value) throw Error('A business manager can configure Accounting posting.');
       binding=current;
       await refresh();
+      try { await loadProjects(null); }
+      catch (error) { if (![403,404].includes(error.status)) throw error; }
     });
   }
 }
@@ -272,7 +314,7 @@ function installLedger(view,host,context,signal) {
 export function mount(host) {
   const view=mountBinaryStudio(host, {
     name:manifest.name,extension:manifest.extension,openExtensions:[manifest.extension],
-    browserSession:true,scopedStorage:true,
+    browserSession:true,scopedStorage:true,projectStore,
   });
   if (host.session().public.kind!=='registered') return view;
   const controller=new AbortController();

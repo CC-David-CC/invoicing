@@ -11,8 +11,8 @@ from uuid import uuid4
 import psycopg
 
 
-def verify(database, fixtures, original, time_reference):
-    if database != 'webos_qa_invoice01':
+def verify(database, fixtures, original, time_reference, *, catalog=False):
+    if database != 'webos_qa_invoice01' and not database.startswith('webos_qa_invoice_ledger_catalog'):
         raise ValueError('Use the isolated Invoicing database')
     checks = []
     with psycopg.connect(dbname=database) as db:
@@ -51,8 +51,21 @@ def verify(database, fixtures, original, time_reference):
         def edition(info):
             return f'{info[0]}.{info[1]}'
 
+        ids = {}
+
+        def project_id(name):
+            return ids.setdefault(name, uuid4())
+
+        def is_catalog(name):
+            return catalog and name.endswith('.invoicebook')
+
         def save(name, project, previous=None):
             body = json.dumps(project,ensure_ascii=False,separators=(',',':')).encode()
+            if is_catalog(name):
+                item, title, revision, digest, size = db.execute(
+                    'SELECT * FROM webos_invoice.save_project(%s,%s,%s,%s)',
+                    (project_id(name),name,edition(previous) if previous else None,body)).fetchone()
+                return item, int(revision.rsplit('.',1)[1]), digest, size, True
             row = db.execute('SELECT * FROM webos_files.accept_transfer(%s,%s,%s,%s,%s)',
                 ([name], previous[2] if previous else None, body, sha256(body).hexdigest(),
                  edition(previous) if previous else None)).fetchone()
@@ -60,7 +73,11 @@ def verify(database, fixtures, original, time_reference):
             return row
 
         def opened(name, info):
-            body, = db.execute('SELECT webos_files.open_generated(%s,%s,%s)',([name],*info[:2])).fetchone()
+            if is_catalog(name):
+                body, = db.execute('SELECT body FROM webos_invoice.open_project(%s,%s)',
+                                   (project_id(name),edition(info))).fetchone()
+            else:
+                body, = db.execute('SELECT webos_files.open_generated(%s,%s,%s)',([name],*info[:2])).fetchone()
             assert sha256(body).hexdigest()==info[2] and len(body)==info[3]
             return json.loads(body)
 
@@ -121,7 +138,7 @@ def verify(database, fixtures, original, time_reference):
                 reject(label,'22023',lambda:save(name,bad,paid))
             check('Newer saved project still regenerates after failed writes',opened(name,paid)==final)
         with session(worker):
-            reject('Worker does not inherit owner file access','WF409',lambda:opened(name,paid))
+            reject('Worker does not inherit owner project access','WF404' if catalog else 'WF409',lambda:opened(name,paid))
         with session(ordinary):
             reject('Ordinary account cannot create an invoice book','42501',lambda:save('Ordinary.invoicebook',grocery))
         check('No generated project bytes are stored in content',db.execute('SELECT count(*) FROM webos_files.revision r '
@@ -150,11 +167,22 @@ def verify(database, fixtures, original, time_reference):
             def advance():
                 return db.execute('SELECT webos_invoice.advance_time()').fetchone()[0]
             def route(info,client='carrier'):
+                if catalog:
+                    return db.execute('SELECT webos_invoice.route_catalog_time(%s,%s,%s,%s,%s,%s,%s,%s)',
+                        (business,[source_name],edition(source),work_id,project_id(destination),edition(info),client,'USD')).fetchone()[0]
                 return db.execute('SELECT webos_invoice.route_time(%s,%s,%s,%s,%s,%s,%s,%s)',
                     (business,[source_name],edition(source),work_id,[destination],edition(info),client,'USD')).fetchone()[0]
             def status():
+                if catalog:
+                    return db.execute('SELECT webos_invoice.catalog_time_status(%s,%s)',
+                        (business,project_id(destination))).fetchone()[0][0]
                 return db.execute('SELECT webos_invoice.time_status(%s,%s)',(business,[destination])).fetchone()[0][0]
             def latest():
+                if catalog:
+                    item, revision, digest, size = db.execute(
+                        'SELECT id,revision,digest,size FROM webos_invoice.open_project(%s,NULL)',
+                        (project_id(destination),)).fetchone()
+                    return item, int(revision.rsplit('.',1)[1]), digest, size
                 return db.execute('SELECT id,ordinal,digest,size FROM webos_files.file_info(%s)',([destination],)).fetchone()
 
             check('Approved work waits for an explicit route',advance() is None)
@@ -220,4 +248,4 @@ def verify(database, fixtures, original, time_reference):
             check('Original approval remains exact beside its one credit draft',len(bills)==2 and bills[0]==work_invoice
                   and [line['rate'] for line in bills[1]['items']]==[-75] and status()['posted']==3)
         db.rollback()
-    return {'checks':checks,'count':len(checks)}
+    return {'catalog':catalog,'checks':checks,'count':len(checks)}
