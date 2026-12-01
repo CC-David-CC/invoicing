@@ -10,4 +10,4 @@ With Node 24.22.3, run `npm ci`, `npm test -- --maxWorkers=2`, and `npm run buil
 
 [Original HeyPuter source revision](https://github.com/HeyPuter/everything/tree/4942b165249ac1bec4109063cee242824877309e/src/invoicing) · [MIT license](LICENSE) · [Third-party notices](public/legal)
 
-PostgreSQL stores accepted invoice revisions and generates the editable project when requested. A business manager can connect approved Time Tracking work to a customer in a saved invoice book and review the resulting draft. A manager can also connect a saved Accounting project so an issued invoice and each payment create separate journals. See [database structure and verification](server/POSTGRES.md).
+PostgreSQL stores accepted invoice revisions and generates the editable project when requested. In **Time billing**, a business manager can choose a saved Time Tracking project or a named timesheet, connect a work project to a customer, and review the resulting draft. A manager can also connect a saved Accounting project so an issued invoice and each payment create separate journals. See [database structure and verification](server/POSTGRES.md).

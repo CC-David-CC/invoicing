@@ -1,0 +1,78 @@
+BEGIN;
+
+-- Connect two accepted managed projects without making a Files copy.
+CREATE FUNCTION webos_invoice.route_project_time(team uuid,src text[],source_item_id uuid,source_revision text,work_id text,
+    dst text[],item_id uuid,destination_revision text,client_id text,currency_code text) RETURNS uuid
+LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+DECLARE actor text:=webos_teams.document_actor('invoicing','replace'); time_file record; invoice_file record;
+    work_key text:='projects:'||work_id; target webos_invoice.time_route; route_id uuid; invoice_book jsonb;
+BEGIN
+    IF actor IS DISTINCT FROM webos_teams.manager(team) OR NOT webos_files.preview_available('time-tracking') THEN
+        RAISE EXCEPTION 'Time billing requires the project manager' USING ERRCODE='42501';
+    END IF;
+    IF coalesce(work_id,'') !~ '^[A-Za-z0-9_-]{1,128}$' OR coalesce(client_id,'') !~ '^[A-Za-z0-9_-]{1,128}$'
+        OR coalesce(currency_code,'') !~ '^[A-Z]{3}$' THEN
+        RAISE EXCEPTION 'Choose a work project, customer and currency' USING ERRCODE='22023';
+    END IF;
+    PERFORM pg_advisory_xact_lock(4831,0);
+    SELECT * INTO time_file FROM webos_invoice.routing_book(actor,'time-tracking/1-json-1',src,source_item_id);
+    SELECT * INTO invoice_file FROM webos_invoice.routing_book(actor,'invoicing/1-json-1',dst,item_id);
+    IF time_file.id IS NULL OR time_file.id::text||'.'||time_file.ordinal IS DISTINCT FROM source_revision
+        OR invoice_file.id IS NULL OR invoice_file.id::text||'.'||invoice_file.ordinal IS DISTINCT FROM destination_revision THEN
+        RAISE EXCEPTION 'Reopen the latest accepted projects before connecting billing' USING ERRCODE='WF409';
+    END IF;
+    IF webos_teams.native_key('time-tracking',actor,time_file.id,time_file.ordinal) IS NULL
+        OR webos_teams.native_key('invoicing',actor,invoice_file.id,invoice_file.ordinal) IS NULL
+        OR EXISTS(SELECT FROM webos_teams.working_copy WHERE (worker,item) IN ((actor,time_file.id),(actor,invoice_file.id)))
+        OR EXISTS(SELECT FROM webos_time.approval_book a WHERE (a.owner_subject,a.item)=(actor,time_file.id) AND a.business<>team)
+        OR NOT EXISTS(SELECT FROM webos_time.record_order r WHERE (r.subject,r.item,r.native_key)=(actor,time_file.id,work_key)
+            AND r.since<=time_file.ordinal AND (r.until IS NULL OR r.until>time_file.ordinal)) THEN
+        RAISE EXCEPTION 'Choose the original paired projects for this business' USING ERRCODE='22023';
+    END IF;
+    invoice_book:=webos_invoice.read_native(actor,invoice_file.id,invoice_file.ordinal);
+    IF NOT EXISTS(SELECT FROM jsonb_array_elements(invoice_book#>'{backup,clients}') c
+        WHERE c->>'id'=client_id AND c->>'deletedAt' IS NULL) THEN
+        RAISE EXCEPTION 'Destination customer is unavailable' USING ERRCODE='22023';
+    END IF;
+    IF source_item_id IS NULL THEN
+        PERFORM webos_teams.bind_project(team,src,source_revision,'time-tracking');
+    ELSE
+        PERFORM webos_teams.bind_app_project(team,source_item_id,source_revision,'time-tracking/1-json-1');
+    END IF;
+    IF item_id IS NULL THEN
+        PERFORM webos_teams.bind_project(team,dst,destination_revision,'invoicing');
+    ELSE
+        PERFORM webos_teams.bind_app_project(team,item_id,destination_revision,'invoicing/1-json-1');
+    END IF;
+    SELECT * INTO target FROM webos_invoice.time_route r
+    WHERE (r.owner_subject,r.source_item,r.work_project,r.currency)=(actor,time_file.id,work_key,currency_code);
+    IF FOUND THEN
+        IF (target.business,target.destination_item,target.customer) IS DISTINCT FROM (team,invoice_file.id,client_id) THEN
+            RAISE EXCEPTION 'This work and currency already have a billing destination' USING ERRCODE='WF409';
+        END IF;
+        RETURN target.route;
+    END IF;
+    INSERT INTO webos_invoice.time_route(business,owner_subject,source_item,work_project,currency,destination_item,customer)
+    VALUES(team,actor,time_file.id,work_key,currency_code,invoice_file.id,client_id) RETURNING route INTO route_id;
+    RETURN route_id;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION webos_invoice.route_project_time(team uuid,src text[],source_revision text,work_id text,
+    dst text[],item_id uuid,destination_revision text,client_id text,currency_code text) RETURNS uuid
+LANGUAGE sql SET search_path=pg_catalog AS $$
+    SELECT webos_invoice.route_project_time(team,src,NULL,source_revision,work_id,dst,item_id,
+        destination_revision,client_id,currency_code);
+$$;
+
+CREATE FUNCTION webos_invoice.route_timesheet_project(team uuid,source_item_id uuid,source_revision text,work_id text,
+    dst text[],item_id uuid,destination_revision text,client_id text,currency_code text) RETURNS uuid
+LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog AS $$
+    SELECT webos_invoice.route_project_time(team,NULL,source_item_id,source_revision,work_id,dst,item_id,
+        destination_revision,client_id,currency_code);
+$$;
+
+REVOKE ALL ON FUNCTION webos_invoice.route_project_time(uuid,text[],uuid,text,text,text[],uuid,text,text,text),
+    webos_invoice.route_timesheet_project(uuid,uuid,text,text,text[],uuid,text,text,text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION webos_invoice.route_timesheet_project(uuid,uuid,text,text,text[],uuid,text,text,text) TO :"files_role";
+COMMIT;

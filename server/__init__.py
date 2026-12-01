@@ -89,10 +89,12 @@ def dispatch(store, principal, request):
 
     catalog = 'project' in request
     destination_catalog = 'destinationProject' in request
+    timesheet_catalog = 'sourceProject' in request
     selector = 'project' if catalog else 'path'
     fields = ('resource', 'operation', 'business', selector)
     if operation == 'route-time':
-        fields += ('revision', 'sourcePath', 'sourceRevision', 'workProject', 'customer', 'currency')
+        fields += ('revision', 'sourceProject' if timesheet_catalog else 'sourcePath',
+                   'sourceRevision', 'workProject', 'customer', 'currency')
     elif operation == 'ledger-route':
         destination_selector = 'destinationProject' if destination_catalog else 'destination'
         fields += ('revision', destination_selector, 'destinationRevision', 'destinationBook', 'currency',
@@ -120,11 +122,19 @@ def dispatch(store, principal, request):
         for field in ('revision', 'sourceRevision', 'workProject', 'customer', 'currency'):
             if not isinstance(request[field], str) or not 1 <= len(request[field]) <= 128:
                 raise Denied('Expected an accepted revision and billing selection')
-        query = ('SELECT webos_invoice.route_catalog_time(%s,%s,%s,%s,%s,%s,%s,%s)' if catalog else
-                 'SELECT webos_invoice.route_time(%s,%s,%s,%s,%s,%s,%s,%s)')
-        route, = db.execute(query, (business, list(parts(request['sourcePath'])), request['sourceRevision'],
-                                  request['workProject'], source, request['revision'], request['customer'],
-                                  request['currency'])).fetchone()
+        fields = (request['sourceRevision'], request['workProject'])
+        destination = (request['revision'], request['customer'], request['currency'])
+        if timesheet_catalog:
+            timesheet = identifier(request['sourceProject'])
+            project_revision(timesheet, request['sourceRevision'])
+            route, = db.execute('SELECT webos_invoice.route_timesheet_project(%s,%s,%s,%s,%s,%s,%s,%s,%s)',
+                (business, timesheet, *fields, None if catalog else source, source if catalog else None,
+                 *destination)).fetchone()
+        else:
+            query = ('SELECT webos_invoice.route_catalog_time(%s,%s,%s,%s,%s,%s,%s,%s)' if catalog else
+                     'SELECT webos_invoice.route_time(%s,%s,%s,%s,%s,%s,%s,%s)')
+            route, = db.execute(query, (business, list(parts(request['sourcePath'])), *fields,
+                                       source, *destination)).fetchone()
     return {'route': str(route)}
 
 

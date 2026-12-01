@@ -11,8 +11,8 @@ from uuid import uuid4
 import psycopg
 
 
-def verify(database, fixtures, original, time_reference, *, catalog=False):
-    if database != 'webos_qa_invoice01' and not database.startswith('webos_qa_invoice_ledger_catalog'):
+def verify(database, fixtures, original, time_reference, *, catalog=False, source_catalog=False):
+    if database != 'webos_qa_invoice01' and not database.startswith(('webos_qa_invoice_ledger_catalog','webos_qa_time_catalog')):
         raise ValueError('Use the isolated Invoicing database')
     checks = []
     with psycopg.connect(dbname=database) as db:
@@ -61,6 +61,10 @@ def verify(database, fixtures, original, time_reference, *, catalog=False):
 
         def save(name, project, previous=None):
             body = json.dumps(project,ensure_ascii=False,separators=(',',':')).encode()
+            if source_catalog and name.endswith('.timesheet'):
+                item, _, revision, digest, size = db.execute('SELECT * FROM webos_time.save_project(%s,%s,%s,%s)',
+                    (project_id(name),name,edition(previous) if previous else None,body)).fetchone()
+                return item, int(revision.rsplit('.',1)[1]), digest, size, True
             if is_catalog(name):
                 item, title, revision, digest, size = db.execute(
                     'SELECT * FROM webos_invoice.save_project(%s,%s,%s,%s)',
@@ -161,12 +165,19 @@ def verify(database, fixtures, original, time_reference, *, catalog=False):
             source=save(source_name,time_reference)
             dest=save(destination,destination_doc)
             def approve(info):
+                if source_catalog:
+                    return db.execute('SELECT webos_time.review_catalog_work(%s,%s,%s,true)',
+                        (business,info[0],edition(info))).fetchone()[0]
                 return db.execute('SELECT webos_time.review_work(%s,%s,%s,true)',(business,[source_name],edition(info))).fetchone()[0]
             approval=approve(source)
             check('Signed approval starts with two events',sorted(r['deltaCents'] for r in approval['entries'])==['5000','7500'])
             def advance():
                 return db.execute('SELECT webos_invoice.advance_time()').fetchone()[0]
             def route(info,client='carrier'):
+                if source_catalog:
+                    return db.execute('SELECT webos_invoice.route_timesheet_project(%s,%s,%s,%s,%s,%s,%s,%s,%s)',
+                        (business,source[0],edition(source),work_id,None if catalog else [destination],
+                         project_id(destination) if catalog else None,edition(info),client,'USD')).fetchone()[0]
                 if catalog:
                     return db.execute('SELECT webos_invoice.route_catalog_time(%s,%s,%s,%s,%s,%s,%s,%s)',
                         (business,[source_name],edition(source),work_id,project_id(destination),edition(info),client,'USD')).fetchone()[0]

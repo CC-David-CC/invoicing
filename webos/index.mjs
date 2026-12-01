@@ -4,6 +4,7 @@ import manifest from './app.json' with {type:'json'};
 const maxBytes=32*1024*1024;
 const projectStore=createAppProjectStore({resource:manifest.id,name:manifest.name,maxBytes});
 const accountingStore=createAppProjectStore({resource:'accounting',name:'Accounting',maxBytes});
+const timeStore=createAppProjectStore({resource:'time-tracking',name:'Time Tracking',maxBytes:128*1024*1024});
 const bookSelector=({path,project})=>project ? {project} : {path};
 
 async function readNamed(files,path,signal) {
@@ -50,6 +51,11 @@ function installBilling(view,host,context,signal) {
     dialog.setAttribute('aria-label','Time billing');
     dialog.style.cssText='max-width:90vw;max-height:85dvh;overflow:auto';
     const business=element('select'),work=element('select'),customer=element('select'),currency=element('input');
+    const timesheets=element('select'),catalogLabel=label('Saved timesheet',timesheets);
+    const versions=new Map();
+    let next=null;
+    timesheets.append(new Option('Choose saved timesheet',''));
+    catalogLabel.hidden=true;
     const summary=element('p'),sourceName=element('p'),receipts=element('ul');
     summary.setAttribute('role','status');
     currency.maxLength=3;
@@ -57,12 +63,12 @@ function installBilling(view,host,context,signal) {
     const choose=button('Choose timesheet',()=>run(async()=>{
       const picked=await host.storage.pickWorkspaceFile({extensions:['.timesheet'],signal});
       if (!picked) return;
-      source=await readNamed(context.files,String(picked).replace(/^\//,''),signal);
-      const backup=source.document.backup;
-      work.replaceChildren(...backup.projects.filter(row=>!row.archived).map(row=>new Option(row.name,row.id)));
-      currency.value=backup.settings.currency||'USD';
-      sourceName.textContent=source.path;
+      timesheets.value='';
+      selectSource(null);
+      selectSource(await readNamed(context.files,String(picked).replace(/^\//,''),signal));
     }));
+    const moreTimesheets=button('More timesheets',()=>run(loadTimesheets));
+    moreTimesheets.hidden=true;
     const connect=button('Connect billing',()=>run(async()=>{
       const binding=view.inspect();
       if (binding.dirty || (binding.project??null)!==(destination.project??null) ||
@@ -71,13 +77,14 @@ function installBilling(view,host,context,signal) {
       }
       const value=currency.value.trim().toUpperCase();
       if (!/^[A-Z]{3}$/.test(value)) throw Error('Enter a three-letter billing currency.');
+      const sourceSelector=source.project ? {sourceProject:source.project} : {sourcePath:source.path};
       await request('route-time',{business:business.value,...bookSelector(destination),revision:destination.revision,
-        sourcePath:source.path,sourceRevision:source.revision,workProject:work.value,customer:customer.value,currency:value});
+        ...sourceSelector,sourceRevision:source.revision,workProject:work.value,customer:customer.value,currency:value});
       await refreshStatus();
     }));
     const refresh=button('Refresh receipts',()=>run(refreshStatus));
     const close=button('Close',()=>dialog.close());
-    dialog.append(element('h2','Time billing'),label('Business',business),sourceName,choose);
+    dialog.append(element('h2','Time billing'),label('Business',business),catalogLabel,moreTimesheets,sourceName,choose);
     const mapping=element('p');
     mapping.append(label('Work project',work),' ',label('Customer',customer),' ',label('Currency',currency));
     const actions=element('p');
@@ -85,9 +92,26 @@ function installBilling(view,host,context,signal) {
     dialog.append(mapping,summary,receipts,actions);
     let source=null,destination=null,busy=false;
 
+    function selectSource(value) {
+      source=value;
+      const backup=value?.document.backup;
+      work.replaceChildren(...(backup?.projects ?? []).filter(row=>!row.archived).map(row=>new Option(row.name,row.id)));
+      currency.value=backup?.settings.currency||'USD';
+      sourceName.textContent=value?.title ?? value?.path ?? '';
+    }
+    async function loadTimesheets() {
+      const page=await timeStore.list(context.files,next);
+      for (const row of page.projects) {
+        versions.set(row.id,row.acceptedRevision);
+        timesheets.append(new Option(row.title,row.id));
+      }
+      catalogLabel.hidden=!versions.size;
+      next=page.next;
+      moreTimesheets.hidden=!next;
+    }
     function updateControls() {
       const blocked=busy || !business.value || !destination;
-      for (const control of [choose,refresh,customer,currency]) control.disabled=blocked;
+      for (const control of [choose,refresh,customer,currency,timesheets,moreTimesheets]) control.disabled=blocked;
       work.disabled=blocked || !work.value;
       connect.disabled=blocked || !source || !work.value || !customer.value;
     }
@@ -121,6 +145,11 @@ function installBilling(view,host,context,signal) {
       }
     }
     business.onchange=()=>void run(refreshStatus);
+    timesheets.onchange=()=>void run(async()=>{
+      const id=timesheets.value;
+      selectSource(null);
+      if (id) selectSource(await readProject(timeStore,context.files,id,versions.get(id)));
+    });
     work.onchange=()=>{updateControls();};
     customer.onchange=updateControls;
     const end=()=>dialog.close();
@@ -149,6 +178,8 @@ function installBilling(view,host,context,signal) {
       const clients=destination.document.backup.clients.filter(row=>!row.deletedAt);
       customer.append(...clients.map(row=>new Option(row.name,row.id)));
       await refreshStatus();
+      try { await loadTimesheets(); }
+      catch(error) { if (![403,404].includes(error.status)) throw error; }
     });
   }
 }
