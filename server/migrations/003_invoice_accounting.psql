@@ -1,0 +1,385 @@
+BEGIN;
+
+-- A portable invoice book has one posting origin within one business. Files
+-- identity survives rename or move. A copy stays editable outside the route.
+CREATE TABLE webos_invoice.ledger_origin (
+    business uuid REFERENCES webos_teams.business,
+    document_key text,
+    owner_subject text NOT NULL, item uuid NOT NULL,
+    PRIMARY KEY(business,document_key),
+    UNIQUE(owner_subject,item),
+    FOREIGN KEY(owner_subject,item) REFERENCES webos_files.item
+);
+ALTER TABLE webos_invoice.ledger_origin ENABLE ROW LEVEL SECURITY;
+
+CREATE FUNCTION webos_invoice.issuer_valid(issuer jsonb) RETURNS boolean
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT issuer IS NULL OR issuer='null' OR coalesce((
+        jsonb_typeof(issuer)='object' AND jsonb_typeof(issuer->'id')='string'
+        AND issuer->>'id' ~ '^[A-Za-z0-9_-]{1,64}$'
+        AND jsonb_typeof(issuer->'name')='string' AND length(btrim(issuer->>'name')) BETWEEN 1 AND 120
+        AND jsonb_typeof(issuer->'address')='string' AND length(issuer->>'address')<=500
+        AND jsonb_typeof(issuer->'taxId')='string' AND length(issuer->>'taxId')<=80
+        AND issuer->>'currency'=ANY(ARRAY['USD','EUR','GBP','CAD','AUD','JPY','CHF','SEK','NOK','DKK','INR',
+            'BRL','MXN','ZAR','SGD','NZD','AED','PLN','TRY','KES'])
+        AND (issuer->>'timeZone'='UTC' OR (position('/' IN issuer->>'timeZone')>0
+            AND length(issuer->>'timeZone')<=80
+            AND EXISTS(SELECT FROM pg_timezone_names WHERE name=issuer->>'timeZone')))
+    ),false)
+$$;
+
+-- These totals use exact numeric intermediates and mirror the editor's
+-- documented line, discount and named-tax rounding. The ledger stores
+-- signed integer hundredths and rejects fractions of a yen.
+CREATE FUNCTION webos_invoice.amounts(doc jsonb)
+RETURNS TABLE(net bigint,tax bigint,total bigint) LANGUAGE sql IMMUTABLE SET search_path=pg_catalog AS $$
+    WITH lines AS MATERIALIZED (
+        SELECT n,
+            floor(coalesce(nullif(line->>'qty','')::numeric,0)*coalesce(nullif(line->>'rate','')::numeric,0)*100+0.5) AS cents,
+            CASE WHEN jsonb_typeof(line->'taxes')='array' THEN line->'taxes'
+                 WHEN jsonb_typeof(doc->'taxes')='array' THEN doc->'taxes'
+                 ELSE jsonb_build_array(jsonb_build_object('label','','rate',doc->'taxRate')) END AS rates
+        FROM jsonb_array_elements(doc->'items') WITH ORDINALITY x(line,n)
+    ), totals AS (
+        SELECT coalesce(sum(cents),0) AS subtotal FROM lines
+    ), base AS (
+        SELECT subtotal, subtotal-least(greatest(0,subtotal),greatest(0,
+            CASE doc->>'discountType'
+                WHEN 'fixed' THEN floor(coalesce(nullif(doc->>'discountValue','')::numeric,0)*100+0.5)
+                WHEN 'percent' THEN floor(subtotal*coalesce(nullif(doc->>'discountValue','')::numeric,0)/100+0.5)
+                ELSE 0 END)) AS taxable
+        FROM totals
+    ), rates AS (
+        SELECT DISTINCT ON(l.n,btrim(coalesce(v->>'label','')),nullif(v->>'rate','')::numeric)
+            l.n,l.cents,coalesce(v->>'label','') AS label,(v->>'rate')::numeric AS rate
+        FROM lines l CROSS JOIN LATERAL jsonb_array_elements(l.rates) WITH ORDINALITY x(v,s)
+        WHERE nullif(v->>'rate','')::numeric>0
+        ORDER BY l.n,btrim(coalesce(v->>'label','')),nullif(v->>'rate','')::numeric,s
+    ), rated AS (
+        SELECT r.*,sum(rate) OVER(PARTITION BY n) AS combined_rate FROM rates r
+    ), named_taxes AS (
+        SELECT r.label,r.rate,floor(sum(r.cents*
+            CASE WHEN b.subtotal>0 THEN b.taxable/b.subtotal ELSE 1 END*r.rate/
+            CASE WHEN doc->'taxInclusive'='true' THEN 100+r.combined_rate ELSE 100 END)+0.5) AS cents
+        FROM rated r CROSS JOIN base b GROUP BY r.label,r.rate
+    ), tax_total AS (
+        SELECT coalesce(sum(cents),0) AS cents FROM named_taxes
+    )
+    SELECT (b.taxable-CASE WHEN doc->'taxInclusive'='true' THEN t.cents ELSE 0 END)::bigint,
+        t.cents::bigint,(b.taxable+CASE WHEN doc->'taxInclusive'='true' THEN 0 ELSE t.cents END)::bigint
+    FROM base b CROSS JOIN tax_total t
+$$;
+
+CREATE FUNCTION webos_invoice.ledger_entries(doc jsonb,currency_code text)
+RETURNS TABLE(entry_key text,invoice_key text,kind text,day date,amount bigint,taxes bigint,signature text,
+              retired boolean,correction_day date,reference text)
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    WITH docs AS MATERIALIZED (
+        SELECT d.body AS invoice,d.body->>'id' AS id,d.body->>'number' AS number
+        FROM webos_invoice.documents(doc) d
+        WHERE d.body->>'kind'='invoice' AND coalesce(d.body->>'currency','USD')=currency_code
+            AND d.body->>'status' IN ('sent','void')
+    ), valued AS MATERIALIZED (
+        SELECT d.*,a.total,a.tax FROM docs d CROSS JOIN LATERAL webos_invoice.amounts(d.invoice) a
+    )
+    SELECT 'issue:'||d.id,'issue:'||d.id,'invoice-issue',webos_invoice.civil_day(d.invoice->>'issueDate'),d.total,d.tax,
+        encode(sha256(convert_to(jsonb_build_array(d.number,d.invoice->'clientId',d.invoice->'issuer',
+            d.invoice->'issueDate',d.invoice->'dueDate',d.total,d.tax)::text,'UTF8')),'hex'),
+        d.invoice->>'status'='void',nullif(d.invoice->>'voidedOn','')::date,NULL
+    FROM valued d
+    UNION ALL
+    SELECT 'receipt:'||d.id||':'||(p->>'id'),'issue:'||d.id,
+        CASE WHEN (p->>'amount')::numeric<0 THEN 'invoice-refund' ELSE 'invoice-collection' END,
+        webos_invoice.civil_day(p->>'date'),webos_invoice.minor_units(p->'amount',currency_code),0,
+        encode(sha256(convert_to((p-'deletedAt')::text,'UTF8')),'hex'),
+        p->>'deletedAt' IS NOT NULL,nullif(left(p->>'deletedAt',10),'')::date,
+        CASE WHEN p->>'method' IN ('Bank transfer','Check') THEN nullif(btrim(p->>'note'),'') END
+    FROM docs d CROSS JOIN LATERAL jsonb_array_elements((d.invoice->'payments')||coalesce(d.invoice->'trashedPayments','[]')) p
+    UNION ALL
+    SELECT 'writeoff:'||d.id||':'||(d.invoice#>>'{writeOff,at}'),'issue:'||d.id,'invoice-writeoff',
+        webos_invoice.civil_day(d.invoice#>>'{writeOff,date}'),balance.cents,0,
+        encode(sha256(convert_to(jsonb_build_array(d.invoice->'writeOff',balance.cents)::text,'UTF8')),'hex'),
+        false,NULL,NULL
+    FROM valued d CROSS JOIN LATERAL (
+        SELECT d.total-coalesce(sum(webos_invoice.minor_units(x->'amount',currency_code)),0)::bigint AS cents
+        FROM jsonb_array_elements(d.invoice->'payments') x
+    ) balance
+    WHERE jsonb_typeof(d.invoice->'writeOff')='object'
+$$;
+
+CREATE FUNCTION webos_invoice.route_ledger(team uuid,src text[],source_revision text,
+    dst text[],destination_revision text,destination_book_id text,currency_code text,accounts jsonb,bank_domain text)
+RETURNS uuid LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog SET jit=off AS $$
+DECLARE signed_subject text:=webos_teams.document_actor('invoicing','replace'); source_file record; dest_file record;
+    source_project_id uuid; dest_project_id uuid; native_key text; dest_book bigint; link webos_accounting.route;
+BEGIN
+    IF signed_subject IS DISTINCT FROM webos_teams.manager(team) THEN RAISE EXCEPTION 'Invoicing manager required' USING ERRCODE='42501'; END IF;
+    IF coalesce(currency_code,'') !~ '^[A-Z]{3}$' OR jsonb_typeof(accounts) IS DISTINCT FROM 'object'
+        OR (SELECT array_agg(key ORDER BY key COLLATE "C") FROM jsonb_each(accounts)) IS DISTINCT FROM ARRAY['bad-debt','bank','receivable','revenue','tax']
+        OR (SELECT count(DISTINCT value) FROM jsonb_each_text(accounts))<>5
+        OR EXISTS(SELECT FROM jsonb_each(accounts) WHERE jsonb_typeof(value)<>'string')
+        OR (bank_domain IS NOT NULL AND (bank_domain<>btrim(bank_domain) OR length(bank_domain) NOT BETWEEN 1 AND 120)) THEN
+        RAISE EXCEPTION 'Choose distinct receivable, revenue, tax, settlement and bad-debt accounts' USING ERRCODE='22023';
+    END IF;
+    PERFORM pg_advisory_xact_lock(4831,0);
+    SELECT * INTO source_file FROM webos_files.file_info(src);
+    SELECT * INTO dest_file FROM webos_files.file_info(dst);
+    IF source_file.id IS NULL OR dest_file.id IS NULL
+        OR source_file.id::text||'.'||source_file.ordinal IS DISTINCT FROM source_revision
+        OR dest_file.id::text||'.'||dest_file.ordinal IS DISTINCT FROM destination_revision THEN
+        RAISE EXCEPTION 'Reopen both saved projects before connecting Accounting' USING ERRCODE='WF409';
+    END IF;
+    native_key:=webos_teams.native_key('invoicing',signed_subject,source_file.id,source_file.ordinal);
+    IF native_key IS NULL OR EXISTS(SELECT FROM webos_teams.working_copy WHERE (worker,item)=(signed_subject,source_file.id)) THEN
+        RAISE EXCEPTION 'Choose the manager-owned original invoice book' USING ERRCODE='22023';
+    END IF;
+    IF EXISTS(SELECT FROM webos_invoice.ledger_origin WHERE (business,document_key)=(team,native_key)
+        AND (owner_subject,item)<>(signed_subject,source_file.id)) THEN
+        RAISE EXCEPTION 'This portable invoice book already has a posting origin' USING ERRCODE='WF409';
+    END IF;
+    source_project_id:=webos_teams.bind_project(team,src,source_revision,'invoicing');
+    dest_project_id:=webos_accounting.bind_book(team,dst,destination_revision);
+    SELECT b.book INTO dest_book FROM webos_accounting.snapshot s JOIN webos_accounting.book b USING(snapshot)
+    WHERE (s.owner_subject,s.item,s.ordinal,b.local_id)=(signed_subject,dest_file.id,dest_file.ordinal,destination_book_id)
+        AND coalesce(b.backup_header#>>'{settings,currency}','USD')=currency_code;
+    IF dest_book IS NULL OR EXISTS(
+        SELECT FROM jsonb_each_text(accounts) m WHERE NOT EXISTS(
+            SELECT FROM webos_accounting.record a WHERE (a.book,a.collection,a.id)=(dest_book,'accounts',m.value)
+               AND coalesce((a.fields->>'active')::boolean,true)
+               AND a.fields->>'type'=ANY(CASE m.key
+                  WHEN 'bank' THEN ARRAY['bank','otherCurrentAsset'] WHEN 'receivable' THEN ARRAY['ar']
+                  WHEN 'revenue' THEN ARRAY['income','otherIncome'] WHEN 'tax' THEN ARRAY['otherCurrentLiability']
+                  WHEN 'bad-debt' THEN ARRAY['expense','otherExpense'] END)
+        )) THEN RAISE EXCEPTION 'Book currency or mapped account type does not match' USING ERRCODE='22023'; END IF;
+    SELECT * INTO link FROM webos_accounting.route
+    WHERE (business,source_project,source_book,purpose)=(team,source_project_id,currency_code,'invoice');
+    IF FOUND THEN
+        IF (link.destination,link.destination_book,link.reference_domain) IS DISTINCT FROM (dest_project_id,destination_book_id,bank_domain)
+           OR accounts IS DISTINCT FROM (SELECT jsonb_object_agg(source_account,target_account) FROM webos_accounting.account_mapping WHERE route=link.route) THEN
+            RAISE EXCEPTION 'The existing invoice route differs' USING ERRCODE='WF409';
+        END IF;
+        RETURN link.route;
+    END IF;
+    INSERT INTO webos_invoice.ledger_origin VALUES(team,native_key,signed_subject,source_file.id) ON CONFLICT DO NOTHING;
+    INSERT INTO webos_accounting.route(business,source_project,source_book,destination,destination_book,starting_ordinal,reference_domain,purpose)
+    VALUES(team,source_project_id,currency_code,dest_project_id,destination_book_id,source_file.ordinal,bank_domain,'invoice')
+    RETURNING * INTO link;
+    INSERT INTO webos_accounting.account_mapping
+    SELECT link.route,m.key,m.value FROM jsonb_each_text(accounts) m;
+    -- The destination already represents previously issued documents. Keep
+    -- opening identities from every accepted revision, even after an undo.
+    INSERT INTO webos_accounting.source_decision(route,source_key,signature,canonical)
+    SELECT DISTINCT ON (e.entry_key) link.route,e.entry_key,'opening:'||e.signature,NULL::uuid
+    FROM webos_files.revision r
+    CROSS JOIN LATERAL webos_invoice.ledger_entries(webos_invoice.read_native(r.subject,r.id,r.ordinal),currency_code) e
+    WHERE (r.subject,r.id)=(signed_subject,source_file.id) AND r.ordinal<=source_file.ordinal AND r.codec='invoicing/1-json-1'
+    ORDER BY e.entry_key,r.ordinal DESC;
+    RETURN link.route;
+END;
+$$;
+
+CREATE FUNCTION webos_invoice.ledger_status(team uuid,names text[]) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE signed_subject text:=webos_teams.document_actor('invoicing','read'); f record; result jsonb;
+BEGIN
+    IF signed_subject IS DISTINCT FROM webos_teams.manager(team) THEN RAISE EXCEPTION 'Invoicing manager required' USING ERRCODE='42501'; END IF;
+    SELECT * INTO f FROM webos_files.file_info(names);
+    IF f.id IS NULL THEN RAISE EXCEPTION 'Open the original invoice book' USING ERRCODE='WF404'; END IF;
+    SELECT coalesce(jsonb_agg(to_jsonb(q) ORDER BY q.currency),'[]') INTO result FROM (
+        SELECT r.source_book AS currency,r.destination_book AS "destinationBook",coalesce(receipts.entries,'[]') AS receipts
+        FROM webos_accounting.route r JOIN webos_teams.project p ON (p.business,p.project)=(r.business,r.source_project)
+        LEFT JOIN LATERAL (
+            SELECT jsonb_agg(jsonb_build_object('event',e.event,'kind',e.kind,'date',e.day,
+                'revision',d.item::text||'.'||d.ordinal,'issue',w.reason,'source',e.source_key) ORDER BY e.ordinal,e.day,e.source_key) AS entries
+            FROM webos_accounting.event e
+            LEFT JOIN webos_accounting.delivery d USING(event)
+            LEFT JOIN webos_accounting.retry w USING(event)
+            WHERE e.route=r.route OR e.event IN (SELECT s.canonical FROM webos_accounting.source_decision s WHERE s.route=r.route)
+        ) receipts ON true
+        WHERE r.purpose='invoice' AND (r.business,p.owner_subject,p.item)=(team,signed_subject,f.id)
+    ) q;
+    RETURN result;
+END;
+$$;
+
+CREATE FUNCTION webos_invoice.ledger_reversal(link webos_accounting.route,source text,edition bigint,
+    correct_on date,original uuid) RETURNS uuid
+LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+DECLARE journal webos_accounting.event; lines jsonb;
+BEGIN
+    SELECT * INTO STRICT journal FROM webos_accounting.event WHERE event=original;
+    IF (journal.route,journal.source_key)<>(link.route,source) THEN
+        RAISE EXCEPTION 'Reverse the source that originally recorded this bank reference' USING ERRCODE='WF409';
+    END IF;
+    IF correct_on IS NULL OR correct_on<journal.day THEN
+        RAISE EXCEPTION 'A correction date on or after the original posting is required' USING ERRCODE='22023';
+    END IF;
+    SELECT jsonb_agg(jsonb_build_array(l.account,-l.amount,l.memo) ORDER BY l.position) INTO lines
+    FROM webos_accounting.event_line l WHERE event=original;
+    RETURN webos_accounting.emit(link,source,edition,'invoice-correction',correct_on,journal.currency,
+        'Correction of '||journal.memo,lines,NULL,NULL,original);
+END;
+$$;
+
+CREATE FUNCTION webos_invoice.capture_ledger() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog SET jit=off AS $$
+DECLARE doc jsonb; linked webos_accounting.route; source record; decision webos_accounting.source_decision;
+    invoice jsonb; p jsonb; plan jsonb; mapping jsonb; event_id uuid; issued uuid; prior uuid; undo uuid;
+    paid_through bigint; changed_by text; issued_total bigint; undo_after date;
+BEGIN
+    IF NEW.codec IS DISTINCT FROM 'invoicing/1-json-1' THEN RETURN NEW; END IF;
+    doc:=webos_invoice.read_native(NEW.subject,NEW.id,NEW.ordinal);
+    IF (doc#>'{backup,settings}') ? 'locations' AND (
+        jsonb_typeof(doc#>'{backup,settings,locations}')<>'array' OR
+        EXISTS(SELECT FROM jsonb_array_elements(doc#>'{backup,settings,locations}') v
+               WHERE v='null' OR NOT webos_invoice.issuer_valid(v)) OR
+        EXISTS(SELECT FROM jsonb_array_elements(doc#>'{backup,settings,locations}') v
+               GROUP BY v->>'id' HAVING count(*)>1)
+    ) OR EXISTS(SELECT FROM jsonb_array_elements(doc#>'{backup,recurring}') r
+        WHERE NOT webos_invoice.issuer_valid(r->'issuer'))
+      OR EXISTS(SELECT FROM webos_invoice.documents(doc) d WHERE
+        NOT webos_invoice.issuer_valid(d.body->'issuer') OR EXISTS(
+          SELECT FROM jsonb_array_elements(d.body->'payments'||coalesce(d.body->'trashedPayments','[]')) r
+          WHERE NOT webos_invoice.issuer_valid(r#>'{receiptSnapshot,issuer}')))
+    THEN RAISE EXCEPTION 'Billing location or issued location snapshot is invalid' USING ERRCODE='22023'; END IF;
+
+    FOR linked IN SELECT r.* FROM webos_teams.project b JOIN webos_accounting.route r
+        ON (r.business,r.source_project)=(b.business,b.project) WHERE r.purpose='invoice'
+        AND (b.owner_subject,b.item,b.kind)=(NEW.subject,NEW.id,'invoicing')
+    LOOP
+        SELECT coalesce(jsonb_agg(to_jsonb(e)),'[]') INTO plan FROM webos_invoice.ledger_entries(doc,linked.source_book) e;
+        IF EXISTS(SELECT FROM webos_accounting.source_decision s WHERE s.route=linked.route AND NOT starts_with(s.signature,'opening:')
+            AND NOT starts_with(s.source_key,'writeoff:')
+            AND NOT EXISTS(SELECT FROM jsonb_to_recordset(plan) v(entry_key text) WHERE v.entry_key=s.source_key)) THEN
+            RAISE EXCEPTION 'Keep posted invoices and receipts in the routed book' USING ERRCODE='WF409';
+        END IF;
+        SELECT jsonb_object_agg(source_account,target_account) INTO mapping
+        FROM webos_accounting.account_mapping WHERE route=linked.route;
+        FOR source IN SELECT * FROM jsonb_to_recordset(plan) v(entry_key text,invoice_key text,kind text,day date,amount bigint,
+              taxes bigint,signature text,retired boolean,correction_day date,reference text)
+              ORDER BY CASE kind WHEN 'invoice-issue' THEN 0 WHEN 'invoice-writeoff' THEN 2 ELSE 1 END,day,entry_key LOOP
+            SELECT * INTO decision FROM webos_accounting.source_decision
+                WHERE (route,source_key)=(linked.route,source.entry_key);
+            SELECT d.body INTO STRICT invoice FROM webos_invoice.documents(doc) d WHERE 'issue:'||(d.body->>'id')=source.invoice_key;
+            IF invoice->>'deletedAt' IS NOT NULL AND (source.kind='invoice-issue' AND NOT source.retired) THEN
+                RAISE EXCEPTION 'Use Void to correct an issued invoice before archiving it' USING ERRCODE='WF409';
+            END IF;
+            IF source.kind='invoice-issue' AND source.retired
+                AND ((invoice->'writeOff' IS NOT NULL AND invoice->'writeOff'<>'null') OR
+                    (SELECT coalesce(sum(webos_invoice.minor_units(x->'amount',linked.source_book)),0)
+                     FROM jsonb_array_elements(invoice->'payments') x)<>0) THEN
+                RAISE EXCEPTION 'Clear any write-off or net receipts before voiding the invoice' USING ERRCODE='WF409';
+            END IF;
+            IF decision.route IS NOT NULL THEN
+                IF decision.signature NOT IN (source.signature,'opening:'||source.signature) THEN
+                    RAISE EXCEPTION 'Posted invoice or receipt facts require a linked correction' USING ERRCODE='WF409';
+                END IF;
+                IF decision.canonical IS NULL THEN CONTINUE; END IF;
+                SELECT e.event INTO undo FROM webos_accounting.event e WHERE e.reverses=decision.canonical;
+                IF undo IS NOT NULL AND NOT source.retired THEN
+                    RAISE EXCEPTION 'A corrected financial entry needs a new decision' USING ERRCODE='WF409';
+                END IF;
+                IF source.retired AND undo IS NULL THEN
+                    changed_by:=coalesce(changed_by,webos_teams.manager(linked.business));
+                    IF changed_by<>NEW.subject THEN RAISE EXCEPTION 'Only the invoice manager can correct a posting' USING ERRCODE='42501'; END IF;
+                    PERFORM webos_invoice.ledger_reversal(linked,source.entry_key,NEW.ordinal,
+                        coalesce(source.correction_day,(clock_timestamp() AT TIME ZONE 'UTC')::date),decision.canonical);
+                END IF;
+                CONTINUE;
+            END IF;
+
+            IF source.retired THEN CONTINUE; END IF;
+            changed_by:=coalesce(changed_by,webos_teams.manager(linked.business));
+            IF changed_by<>NEW.subject THEN RAISE EXCEPTION 'Only the invoice manager can commit a posting' USING ERRCODE='42501'; END IF;
+            IF abs(source.amount::numeric)>9007199254740991 OR abs(source.taxes::numeric)>9007199254740991
+                OR (linked.source_book='JPY' AND (mod(source.amount,100)<>0 OR mod(source.taxes,100)<>0)) THEN
+                RAISE EXCEPTION 'Posting requires exact supported minor units' USING ERRCODE='22023';
+            END IF;
+
+            event_id:=NULL;
+            IF source.kind='invoice-issue' AND (source.amount<>0 OR source.taxes<>0) THEN
+                SELECT jsonb_agg(jsonb_build_array(entry.account,entry.amount,invoice->>'number') ORDER BY entry.n)
+                INTO p FROM (VALUES(1,mapping->>'receivable',source.amount),(2,mapping->>'revenue',source.taxes-source.amount),
+                    (3,mapping->>'tax',-source.taxes)) entry(n,account,amount) WHERE entry.amount<>0;
+                event_id:=webos_accounting.emit(linked,source.entry_key,NEW.ordinal,source.kind,source.day,linked.source_book,
+                    'Invoice '||(invoice->>'number'),p,NULL,NULL);
+            ELSIF source.kind='invoice-writeoff' THEN
+                IF source.entry_key IS NULL OR coalesce(invoice#>>'{writeOff,at}','') !~ '^[0-9]{1,16}$' OR source.amount<=0
+                    OR source.day<webos_invoice.civil_day(invoice->>'issueDate') THEN
+                    RAISE EXCEPTION 'A dated write-off requires an outstanding amount' USING ERRCODE='22023';
+                END IF;
+                event_id:=webos_accounting.emit(linked,source.entry_key,NEW.ordinal,source.kind,source.day,linked.source_book,
+                    'Write-off for '||(invoice->>'number'),
+                    jsonb_build_array(jsonb_build_array(mapping->>'bad-debt',source.amount,invoice->>'number'),
+                        jsonb_build_array(mapping->>'receivable',-source.amount,invoice->>'number')),NULL,NULL);
+                INSERT INTO webos_accounting.prerequisite
+                SELECT DISTINCT event_id,s.canonical FROM webos_accounting.source_decision s
+                WHERE s.route=linked.route AND s.canonical IS NOT NULL AND
+                    (s.source_key=source.invoice_key OR starts_with(s.source_key,'receipt:'||(invoice->>'id')||':'));
+            ELSIF source.kind<>'invoice-issue' THEN
+                SELECT s.canonical INTO issued FROM webos_accounting.source_decision s
+                    WHERE (s.route,s.source_key)=(linked.route,source.invoice_key);
+                SELECT total INTO issued_total FROM webos_invoice.amounts(invoice);
+                SELECT hit.p,through.paid INTO STRICT p,paid_through FROM (
+                    SELECT value AS p,n FROM jsonb_array_elements(invoice->'payments') WITH ORDINALITY x(value,n)
+                    WHERE 'receipt:'||(invoice->>'id')||':'||(value->>'id')=source.entry_key
+                ) hit CROSS JOIN LATERAL (
+                    SELECT sum(webos_invoice.minor_units(value->'amount',linked.source_book)) FROM
+                       jsonb_array_elements(invoice->'payments') WITH ORDINALITY x(value,n) WHERE x.n<=hit.n
+                ) through(paid);
+                IF p->'receiptSnapshot' IS NULL OR p#>>'{receiptSnapshot,invoiceNumber}' IS DISTINCT FROM invoice->>'number'
+                    OR webos_invoice.minor_units(p#>'{receiptSnapshot,total}',linked.source_book)<>issued_total
+                    OR webos_invoice.minor_units(p#>'{receiptSnapshot,paid}',linked.source_book)<>paid_through
+                    OR source.day<webos_invoice.civil_day(invoice->>'issueDate') OR paid_through<0
+                    OR length(source.reference)>120 THEN
+                    RAISE EXCEPTION 'The new receipt must balance against the issued invoice and earlier receipts' USING ERRCODE='22023';
+                END IF;
+                prior:=NULL;
+                IF source.reference IS NOT NULL AND linked.reference_domain IS NOT NULL THEN
+                    SELECT b.canonical INTO prior FROM webos_accounting.bank_reference b WHERE
+                        (b.business,b.destination,b.book,b.account,b.domain,b.reference)=(linked.business,linked.destination,
+                        linked.destination_book,mapping->>'bank',linked.reference_domain,source.reference);
+                    IF prior IS NOT NULL AND EXISTS(SELECT FROM webos_accounting.source_decision s
+                         JOIN webos_accounting.route candidate ON candidate.route=s.route
+                         WHERE s.canonical=prior AND candidate.purpose='invoice') THEN
+                        RAISE EXCEPTION 'This bank reference is already recorded by an invoice' USING ERRCODE='WF409';
+                    END IF;
+                    IF prior IS NOT NULL AND issued IS NOT NULL AND NOT EXISTS(SELECT FROM webos_accounting.delivery WHERE event=issued) THEN
+                        RAISE EXCEPTION 'Wait for the issued invoice to post before matching a receipt from another app' USING ERRCODE='WF409';
+                    END IF;
+                END IF;
+                event_id:=webos_accounting.emit(linked,source.entry_key,NEW.ordinal,source.kind,source.day,linked.source_book,
+                    CASE WHEN source.amount<0 THEN 'Refund on ' ELSE 'Receipt for ' END || (invoice->>'number'),
+                    jsonb_build_array(jsonb_build_array(mapping->>'bank',source.amount,p->>'number'),
+                        jsonb_build_array(mapping->>'receivable',-source.amount,p->>'number')),
+                    mapping->>'bank',source.reference);
+                IF issued IS NOT NULL AND prior IS NULL THEN INSERT INTO webos_accounting.prerequisite VALUES(event_id,issued); END IF;
+            END IF;
+            INSERT INTO webos_accounting.source_decision VALUES(linked.route,source.entry_key,source.signature,event_id);
+        END LOOP;
+        FOR decision IN SELECT s.* FROM webos_accounting.source_decision s
+            WHERE s.route=linked.route AND starts_with(s.source_key,'writeoff:') AND s.canonical IS NOT NULL
+                AND NOT EXISTS(SELECT FROM webos_accounting.event e WHERE e.reverses=s.canonical)
+                AND NOT EXISTS(SELECT FROM jsonb_to_recordset(plan) v(entry_key text) WHERE v.entry_key=s.source_key)
+        LOOP
+            SELECT d.body INTO invoice FROM webos_invoice.documents(doc) d WHERE d.body->>'id'=split_part(decision.source_key,':',2);
+            undo_after:=nullif(invoice->>'writeOffReversedOn','')::date;
+            IF invoice IS NULL OR undo_after IS NULL THEN
+                RAISE EXCEPTION 'Use Undo write-off to correct the accepted write-off' USING ERRCODE='WF409';
+            END IF;
+            changed_by:=coalesce(changed_by,webos_teams.manager(linked.business));
+            IF changed_by<>NEW.subject THEN RAISE EXCEPTION 'Only the invoice manager can correct a posting' USING ERRCODE='42501'; END IF;
+            PERFORM webos_invoice.ledger_reversal(linked,decision.source_key,NEW.ordinal,undo_after,decision.canonical);
+        END LOOP;
+    END LOOP;
+    RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER z_invoice_post_to_accounting AFTER INSERT ON webos_files.revision
+    FOR EACH ROW EXECUTE FUNCTION webos_invoice.capture_ledger();
+
+REVOKE ALL ON ALL FUNCTIONS IN SCHEMA webos_invoice FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION webos_invoice.route_ledger(uuid,text[],text,text[],text,text,text,jsonb,text),
+    webos_invoice.ledger_status(uuid,text[]) TO :"files_role";
+COMMIT;

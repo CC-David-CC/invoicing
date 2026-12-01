@@ -1072,13 +1072,13 @@ class Store extends EventTarget {
     const doc = this.doc(id);
     if (!doc) return;
     const { writeOff, ...rest } = doc;
-    await this.saveDoc(rest);
+    await this.saveDoc({ ...rest, writeOffReversedOn: billingDate(doc.issuer) });
   }
 
   async setDocStatus(id, status) {
     const doc = this.doc(id);
     if (!doc) return;
-    await this.saveDoc({ ...doc, status });
+    await this.saveDoc({ ...doc, status, ...(status === 'void' ? { voidedOn: billingDate(doc.issuer) } : {}) });
   }
 
   /* ---------- Payments & receipts ---------- */

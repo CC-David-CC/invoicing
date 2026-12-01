@@ -138,6 +138,137 @@ function installBilling(view,host,context,signal) {
   }
 }
 
+function installLedger(view,host,context,signal) {
+  const launch=button('Accounting posting',open);
+  view.element.querySelector('.binary-studio-tools').append(launch);
+  const request=(operation,fields)=>context.files.request(operation,{resource:manifest.id,...fields});
+  const kinds=[
+    ['receivable','Accounts receivable',['ar']],
+    ['revenue','Revenue',['income','otherIncome']],
+    ['tax','Tax payable',['otherCurrentLiability']],
+    ['bank','Settlement account',['bank','otherCurrentAsset']],
+    ['bad-debt','Bad-debt expense',['expense','otherExpense']],
+  ];
+
+  function open() {
+    if (view.element.querySelector('.invoice-accounting-posting')) return;
+    const dialog=element('dialog');
+    dialog.className='invoice-accounting-posting';
+    dialog.setAttribute('aria-label','Accounting posting');
+    dialog.style.cssText='max-width:90vw;max-height:85dvh;overflow:auto';
+    const business=element('select'),books=element('select'),domain=element('input'),confirmed=element('input');
+    const status=element('p'),fileName=element('p'),receipts=element('ul');
+    domain.maxLength=120;
+    confirmed.type='checkbox';
+    status.setAttribute('role','status');
+    const fields=new Map(kinds.map(([key])=>[key,element('select')]));
+    let binding=null,target=null,ledgers=[],busy=false;
+
+    const choose=button('Choose Accounting file',()=>run(async()=>{
+      const selected=await host.storage.pickWorkspaceFile({extensions:['.accountingbook'],signal});
+      if (!selected) return;
+      const path=String(selected).replace(/^\//,'');
+      const file=await context.files.read(path,{signal});
+      const version=await context.files.version(path,{signal});
+      if (file.sha256!==version.sha256 || !version.acceptedRevision) throw Error('Reopen the latest Accounting project.');
+      target={path,revision:version.acceptedRevision};
+      const doc=JSON.parse(new TextDecoder().decode(file.data));
+      ledgers=[{id:doc.location?.id??'@primary',name:doc.location?.name??'Primary book',doc},
+        ...(doc.books??[]).map(b=>({id:b.profile.id,name:b.profile.name,doc:b.document}))];
+      books.replaceChildren(...ledgers.map(book=>new Option(
+        book.name+' · '+(book.doc.backup.settings.currency||'USD'),book.id)));
+      fileName.textContent=target.path;
+      confirmed.checked=false;
+      fillAccounts();
+    }));
+    const connect=button('Connect Accounting',()=>run(async()=>{
+      const current=view.inspect();
+      if (!binding || current.dirty || current.path!==binding.path || current.acceptedRevision!==binding.acceptedRevision)
+        throw Error('Save and reopen the current invoice book before connecting Accounting.');
+      const selected=ledgers.find(b=>b.id===books.value);
+      const accounts=Object.fromEntries([...fields].map(([key,select])=>[key,select.value]));
+      await request('ledger-route',{business:business.value,path:binding.path,revision:binding.acceptedRevision,
+        destination:target.path,destinationRevision:target.revision,destinationBook:selected.id,
+        currency:selected.doc.backup.settings.currency||'USD',accounts,referenceDomain:domain.value.trim()||null});
+      await refresh();
+    }));
+    const refreshButton=button('Refresh journal receipts',()=>run(refresh));
+    const close=button('Close',()=>dialog.close());
+    const controls=element('p');
+    controls.append(connect,' ',refreshButton,' ',close);
+    dialog.append(element('h2','Accounting posting'),label('Business',business),fileName,choose,
+      label('Destination book',books));
+    for (const [key,text] of kinds) {
+      const row=element('p');
+      row.append(label(text,fields.get(key)));
+      dialog.append(row);
+    }
+    const confirm=element('p');
+    confirm.append(label('Opening invoice balances are recorded in the selected book',confirmed));
+    dialog.append(label('Bank reference domain',domain),confirm,
+      element('p','New invoice issues and receipts post automatically. Use the same bank reference domain across apps that share the settlement account.'),
+      status,receipts,controls);
+
+    function fillAccounts() {
+      const rows=ledgers.find(b=>b.id===books.value)?.doc.backup.collections.accounts??[];
+      for (const [key,,types] of kinds) fields.get(key).replaceChildren(new Option('Choose account',''),
+        ...rows.filter(row=>row.active!==false&&types.includes(row.type)).map(row=>new Option(row.name,row.id)));
+      confirmed.checked=false;
+      update();
+    }
+    function update() {
+      const unavailable=busy||!binding||!business.value;
+      choose.disabled=unavailable;
+      refreshButton.disabled=unavailable;
+      books.disabled=unavailable||!target;
+      connect.disabled=books.disabled||!confirmed.checked||[...fields.values()].some(select=>!select.value);
+      for (const select of fields.values()) select.disabled=books.disabled;
+    }
+    async function refresh() {
+      const {routes}=await request('ledger-status',{business:business.value,path:binding.path});
+      const rows=routes.flatMap(route=>route.receipts);
+      const delivered=rows.filter(row=>row.revision).length;
+      status.textContent=routes.length
+        ? delivered+' posted · '+(rows.length-delivered)+' pending'
+        : 'No Accounting route for this business and invoice book.';
+      receipts.replaceChildren(...rows.map(row=>element('li',
+        [row.date,row.kind.replace('invoice-',''),row.revision??row.issue??'Pending'].join(' · '))));
+    }
+    async function run(action) {
+      if (busy || !dialog.open) return;
+      busy=true;
+      update();
+      try { await action(); }
+      catch (error) {
+        if (dialog.open&&!signal.aborted) status.textContent=error.status===409
+          ? 'Reopen the current projects and check any existing route.' : error.message;
+      } finally { busy=false;update(); }
+    }
+    business.onchange=()=>{if (binding) void run(refresh);};
+    books.onchange=fillAccounts;
+    confirmed.onchange=update;
+    for (const field of fields.values()) field.onchange=update;
+    const end=()=>dialog.close();
+    dialog.onclose=()=>{
+      signal.removeEventListener('abort',end);
+      dialog.remove();
+      if (!signal.aborted) launch.focus();
+    };
+    signal.addEventListener('abort',end,{once:true});
+    view.element.append(dialog);
+    dialog.showModal();
+    void run(async()=>{
+      const current=view.inspect();
+      if (current.dirty || !current.path || !current.acceptedRevision) throw Error('Save and reopen the invoice book first.');
+      const {businesses}=await request('team-list',{});
+      business.append(...businesses.filter(row=>row.role==='manager').map(row=>new Option(row.name,row.id)));
+      if (!business.value) throw Error('A business manager can configure Accounting posting.');
+      binding=current;
+      await refresh();
+    });
+  }
+}
+
 export function mount(host) {
   const view=mountBinaryStudio(host, {
     name:manifest.name,extension:manifest.extension,openExtensions:[manifest.extension],
@@ -152,7 +283,9 @@ export function mount(host) {
     if (!context.valid() || controller.signal.aborted) return;
     const {installTeamProjects}=await import('./team-projects.mjs');
     await installTeamProjects(view,context,controller.signal,manifest);
-    if (!controller.signal.aborted) installBilling(view,host,context,controller.signal);
+    if (controller.signal.aborted) return;
+    installBilling(view,host,context,controller.signal);
+    installLedger(view,host,context,controller.signal);
   }).catch(error=>{
     if (!controller.signal.aborted && ![403,404].includes(error.status)) console.warn('Invoicing team controls unavailable.',error.message);
   });
