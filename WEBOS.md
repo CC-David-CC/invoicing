@@ -4,6 +4,8 @@ This isolated checkout imports src/invoicing and the root MIT license from HeyPu
 
 The .invoicebook file carries the app's versioned backup including invoices by year, client and item records, recurring rules, manual payments, refunds, trash, branding and linked document bytes. The native validator checks backups, followed by document identity, attachment path and byte checks. The WebOS viewer's mountFramedJsonProject supplies private per-document storage. The WebOS index.mjs entry uses the shared document host and its account catalog client. Signed-in projects use the Invoicing codec, accepted revision checks and the account’s existing grants. Export regenerates the editable backup. Existing named My files projects and Anon temporary Files retain their normal Open flow. Manual recording, local receipts and PDF downloads operate in the browser. Email, public share pages and payment links belong to separate service work. Accounting and Expenses overlap bookkeeping and POS overlaps receipt handling.
 
+The Time Tracking retirement hook removes an unused billing route when its source work project is removed. Approved events, pending reversals and posted delivery receipts retain their source and destination references. The billing consumer still requires the currently authorized owner-manager.
+
 ## Physical phone replay
 
 1. Open Office → Invoicing, create an invoice, enter a description and rate, then save. Mark it as sent to record its issued state and choose Record payment. Record a partial manual payment and verify the remaining balance.
