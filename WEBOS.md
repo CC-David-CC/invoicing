@@ -6,6 +6,8 @@ The .invoicebook file carries the app's versioned backup including invoices by y
 
 The Time Tracking retirement hook removes an unused billing route when its source work project is removed. Approved events, pending reversals and posted delivery receipts retain their source and destination references. The billing consumer still requires the currently authorized owner-manager.
 
+Retirement removes private invoice drafts and unused setup while preserving issued and paid editions, original attachments and posting receipts. Team recovery still requires a current project read grant. When an exhausted manager has approved Time Tracking or invoice-to-Accounting work awaiting delivery, the credit sweep defers retirement. The existing owner-manager delivers the work through the normal commands. The next sweep can then revoke the login and perform cleanup. A funded renewal still posts its normal credit charge while work is pending.
+
 ## Physical phone replay
 
 1. Open Office → Invoicing, create an invoice, enter a description and rate, then save. Mark it as sent to record its issued state and choose Record payment. Record a partial manual payment and verify the remaining balance.
