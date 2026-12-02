@@ -11,8 +11,10 @@ from uuid import uuid4
 import psycopg
 
 
-def verify(database, fixtures, original, time_reference, *, catalog=False, source_catalog=False):
-    if database != 'webos_qa_invoice01' and not database.startswith(('webos_qa_invoice_ledger_catalog','webos_qa_time_catalog')):
+def verify(database, fixtures, original, time_reference, *, catalog=False, source_catalog=False, registered=False):
+    if database != 'webos_qa_invoice01' and not database.startswith(('webos_qa_invoice_ledger_catalog','webos_qa_time_catalog')) and not (
+        registered and database == 'webos_qa_lantern_financing_verified01'
+    ):
         raise ValueError('Use the isolated Invoicing database')
     checks = []
     with psycopg.connect(dbname=database) as db:
@@ -24,6 +26,10 @@ def verify(database, fixtures, original, time_reference, *, catalog=False, sourc
             assert result, label
             checks.append(label)
 
+        if registered:
+            db.execute("INSERT INTO webos_files.released_app VALUES('invoicing'),('time-tracking')")
+            db.execute('INSERT INTO webos_teams.registered_access VALUES(true)')
+
         def account(*previews):
             subject, sid = 'user:'+str(uuid4()), str(uuid4())
             x, y = (secrets.token_urlsafe(32) for _ in range(2))
@@ -31,9 +37,10 @@ def verify(database, fixtures, original, time_reference, *, catalog=False, sourc
                        (subject,'qainv'+uuid4().hex[:12],'unusable'))
             db.execute('INSERT INTO webos_identity.registered_session VALUES(%s,%s,%s,0,%s,%s,%s)',
                        (secrets.token_urlsafe(32),sid,subject,int(time.time())+900,x,y))
-            db.execute('INSERT INTO webos_teams.enrolled VALUES(%s)',(subject,))
-            for app in previews:
-                db.execute('INSERT INTO webos_files.app_preview VALUES(%s,%s)',(app,subject))
+            if not registered:
+                db.execute('INSERT INTO webos_teams.enrolled VALUES(%s)',(subject,))
+                for app in previews:
+                    db.execute('INSERT INTO webos_files.app_preview VALUES(%s,%s)',(app,subject))
             return subject,sid,x,y,*epochs
 
         @contextmanager
@@ -144,7 +151,14 @@ def verify(database, fixtures, original, time_reference, *, catalog=False, sourc
         with session(worker):
             reject('Worker does not inherit owner project access','WF404' if catalog else 'WF409',lambda:opened(name,paid))
         with session(ordinary):
-            reject('Ordinary account cannot create an invoice book','42501',lambda:save('Ordinary.invoicebook',grocery))
+            if registered:
+                reject('An eligible unrelated account cannot read the owner’s project',
+                       'WF404' if catalog else 'WF409',lambda:opened(name,paid))
+                private_name='Ordinary.invoicebook'
+                private=save(private_name,grocery)
+                check('Ordinary account creates and reopens its own invoice book',opened(private_name,private)==grocery)
+            else:
+                reject('Ordinary account cannot create an invoice book','42501',lambda:save('Ordinary.invoicebook',grocery))
         check('No generated project bytes are stored in content',db.execute('SELECT count(*) FROM webos_files.revision r '
               'JOIN webos_files.content c USING(digest) WHERE r.subject=%s AND r.codec=%s',(owner[0],'invoicing/1-json-1')).fetchone()==(0,))
         check('Attachment bytes exist once with their original digest',db.execute('SELECT bytes FROM webos_files.content WHERE digest=%s',

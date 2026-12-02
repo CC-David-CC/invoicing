@@ -1,0 +1,38 @@
+BEGIN;
+
+-- Delivery requires current Team eligibility and an owner-manager route.
+CREATE OR REPLACE FUNCTION webos_invoice.advance_time() RETURNS double precision
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE actor text:=webos_files.actor_for('read'); selected record; failure text; accepted text;
+BEGIN
+    IF NOT webos_files.preview_available('invoicing') OR NOT webos_files.preview_available('time-tracking')
+        OR NOT webos_teams.available_to(actor) THEN RETURN NULL; END IF;
+    SELECT r.route,e.approved_edition,e.event_id,w.retry_after INTO selected
+    FROM webos_invoice.time_route r JOIN webos_teams.member m ON (m.business,m.subject,m.role)=(r.business,r.owner_subject,'manager')
+    JOIN webos_time.approval_book b ON (b.business,b.owner_subject,b.item)=(r.business,r.owner_subject,r.source_item)
+    JOIN webos_time.work_event e ON (e.owner_subject,e.item,e.project_key,e.currency)=(b.owner_subject,b.item,r.work_project,r.currency)
+    JOIN webos_time.billing_outbox o USING(event_id)
+    LEFT JOIN webos_invoice.time_retry w ON w.event=o.event_id
+    WHERE r.owner_subject=actor AND NOT EXISTS(SELECT FROM webos_invoice.time_delivery d WHERE d.event=e.event_id)
+        AND NOT EXISTS(
+            SELECT FROM webos_time.work_event curr JOIN webos_time.work_event prior
+              ON (prior.owner_subject,prior.item,prior.entry_key,prior.sequence)=(curr.owner_subject,curr.item,curr.entry_key,curr.prior_sequence)
+            WHERE (curr.owner_subject,curr.item,curr.project_key,curr.currency,curr.approved_edition)=
+                  (e.owner_subject,e.item,e.project_key,e.currency,e.approved_edition)
+              AND NOT EXISTS(SELECT FROM webos_invoice.time_delivery d WHERE d.event=prior.event_id))
+    ORDER BY w.retry_after NULLS FIRST,e.approved_edition,e.work_day,e.event_id LIMIT 1;
+    IF NOT FOUND THEN RETURN NULL; END IF;
+    IF selected.retry_after>clock_timestamp() THEN RETURN greatest(0,extract(epoch FROM selected.retry_after-clock_timestamp())); END IF;
+    BEGIN
+        accepted:=webos_invoice.deliver_time(selected.route,selected.approved_edition);
+        IF accepted IS NULL THEN RAISE EXCEPTION 'Prior approval must be delivered first' USING ERRCODE='WF409'; END IF;
+    EXCEPTION WHEN SQLSTATE 'WF409' OR SQLSTATE 'WF404' OR SQLSTATE '22023' OR SQLSTATE '53100' THEN
+        GET STACKED DIAGNOSTICS failure=MESSAGE_TEXT;
+        INSERT INTO webos_invoice.time_retry VALUES(selected.event_id,left(failure,300),clock_timestamp()+interval '15 seconds')
+            ON CONFLICT(event) DO UPDATE SET reason=excluded.reason,retry_after=excluded.retry_after;
+    END;
+    RETURN 0;
+END;
+$$;
+
+COMMIT;
