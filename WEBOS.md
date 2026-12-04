@@ -10,7 +10,7 @@ Retirement removes private invoice drafts and unused setup while preserving issu
 
 ## Physical phone replay
 
-1. Open Office → Invoicing, create an invoice, enter a description and rate, then save. Mark it as sent to record its issued state and choose Record payment. Record a partial manual payment and verify the remaining balance.
+1. Open Management → Finance & Sales → Invoicing, create an invoice, enter a description and rate, then save. Mark it as sent to record its issued state and choose Record payment. Record a partial manual payment and verify the remaining balance.
 2. Save the project as Review. Close, sign in afresh and use Open in Invoicing. Check the payment receipt and balance. Record the balance payment, save and reopen to verify Paid. Use Export to download the editable book.
 3. Open the same project in a second signed-in session. Save a change in the first session and try to save a different change in the second session. Verify the newer revision survives and the second edit can be saved as a separate project.
 4. Under Anon create a separate invoice, save and reopen the temporary book. A new guest session should show neither the previous guest book nor the account file.

@@ -1,6 +1,6 @@
 # Invoicing for WebOS
 
-Prepare quotes and invoices, record payments, and view receipts. Open **Office → Invoicing**. Print or download a PDF for manual delivery.
+Prepare quotes and invoices, record payments, and view receipts. Open **Management → Finance & Sales → Invoicing**. Print or download a PDF for manual delivery.
 
 Signed in, use **New**, **Save** and **Open** in Invoicing to manage projects in your WebOS account. **Export** downloads an editable `.invoicebook`, and **Import** opens one from your device. You can also open an existing `.invoicebook` from **My files**. Anon books are temporary within the guest session.
 
