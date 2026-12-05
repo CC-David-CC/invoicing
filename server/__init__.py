@@ -188,7 +188,12 @@ def dispatch(store, principal, request):
                 raise
             raise public(text=error.diag.message_primary) from error
     if operation in PROJECT_FIELDS:
-        return project_request(store, principal, request)
+        try:
+            return project_request(store, principal, request)
+        except psycopg.Error as error:
+            if error.sqlstate != 'WM409':
+                raise
+            raise web.HTTPConflict(text=error.diag.message_primary) from error
     if operation in TEAM_FIELDS or operation in TEAM_CATALOG_FIELDS:
         result = dispatch_project(store, principal, request, app='invoicing', catalog_projects=True)
         if operation == 'team-app-submit':
