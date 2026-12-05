@@ -60,7 +60,8 @@ DECLARE who text:=webos_files.require_app_project('invoicing/1-json-1','read'); 
 BEGIN
     op:=webos_invoice.incoming_transfer(who,ref);
     SELECT coalesce(sum(principal),0) INTO used FROM webos_invoice.cc_allocation WHERE operation=op.seq;
-    RETURN webos_ledger.receipt(op)||jsonb_build_object('availablePrincipal',(op.amount-used)::text);
+    RETURN webos_ledger.receipt(op)||jsonb_build_object('availablePrincipal',(op.amount-used)::text,
+        'payerName',coalesce(webos_business.wallet_name(op.subject),op.subject));
 END $$;
 
 -- Native exports can be reopened by their recipients. The issued receipt
@@ -141,6 +142,8 @@ BEGIN
     END IF;
     IF expected IS DISTINCT FROM curr THEN RAISE EXCEPTION 'Reopen the latest invoice book' USING ERRCODE='WF409'; END IF;
     IF EXISTS(SELECT FROM webos_teams.working_copy WHERE (worker,item)=(who,source.id))
+       OR EXISTS(SELECT FROM webos_invoice.cc_allocation a WHERE (a.owner_subject,a.invoice)=(who,invoice_id)
+              AND a.item<>source.id)
        OR EXISTS(SELECT FROM jsonb_array_elements(d.body->'payments') p WHERE p#>>'{ccSettlement,reference}'=ref) THEN
         RAISE EXCEPTION 'Use the original invoice book to apply this transfer' USING ERRCODE='WF409';
     END IF;

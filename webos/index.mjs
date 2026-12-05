@@ -387,6 +387,7 @@ function installCcSettlement(view,context,signal) {
       principal.value=receipt.availablePrincipal==='0' ? '' : receipt.availablePrincipal;
       details.textContent='Received '+coins(receipt.amount)+' on '+new Date(receipt.finishedAt*1000).toISOString().slice(0,10)
         +'. Payer’s fee '+coins(receipt.fee)+'. Available to apply '+coins(receipt.availablePrincipal)+'.'
+        +' Payer '+(receipt.payerName??receipt.sender)+'.'
         +(receipt.purpose?' '+receipt.purpose:'');
     }));
     const apply=element('button','Apply settlement');
