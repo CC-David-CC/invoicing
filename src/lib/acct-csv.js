@@ -33,6 +33,7 @@ export function paymentRows(docs, clients, { category = 'Freelance', baseCurrenc
   for (const doc of docs || []) {
     if (doc.kind !== 'invoice' || doc.status === 'void') continue;
     for (const p of doc.payments || []) {
+      if (p.ccSettlement) continue;
       const client = byId.get(doc.clientId);
       // The convention everywhere a client is named in one slot: company
       // first, person second. A restored backup can hold a client with

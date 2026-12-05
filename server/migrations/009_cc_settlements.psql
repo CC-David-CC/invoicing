@@ -1,0 +1,190 @@
+BEGIN;
+
+-- The signed Ledger operation owns the transfer. Each allocation captures
+-- the portion of its principal and the invoice value the parties discharged.
+CREATE TABLE webos_invoice.cc_allocation (
+    id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    operation bigint NOT NULL REFERENCES webos_ledger.operations,
+    owner_subject text NOT NULL REFERENCES webos_identity.subject,
+    item uuid NOT NULL,
+    invoice text NOT NULL,
+    number text NOT NULL,
+    currency text NOT NULL CHECK (currency ~ '^[A-Z]{3}$'),
+    principal bigint NOT NULL CHECK (principal > 0),
+    face_minor bigint NOT NULL CHECK (face_minor > 0),
+    terms text NOT NULL CHECK (length(terms) BETWEEN 1 AND 600 AND terms=btrim(terms)),
+    recorded_at timestamptz NOT NULL DEFAULT statement_timestamp(),
+    day date NOT NULL,
+    invoice_total bigint NOT NULL,
+    paid_through bigint NOT NULL CHECK (paid_through <= invoice_total),
+    issuer jsonb,
+    UNIQUE (operation,owner_subject,item,invoice)
+);
+CREATE INDEX cc_allocations_by_book ON webos_invoice.cc_allocation(owner_subject,item);
+ALTER TABLE webos_invoice.cc_allocation ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON webos_invoice.cc_allocation FROM PUBLIC;
+
+CREATE FUNCTION webos_invoice.incoming_transfer(who text,ref text) RETURNS webos_ledger.operations
+LANGUAGE plpgsql STABLE SET search_path=pg_catalog AS $$
+DECLARE op webos_ledger.operations; payee text; business uuid;
+BEGIN
+    SELECT * INTO op FROM webos_ledger.operations WHERE reference=ref AND kind='transfer' AND status='posted';
+    payee:=webos_ledger.receipt(op)->>'recipient';
+    IF starts_with(payee,'party:') THEN business:=substr(payee,7)::uuid; END IF;
+    IF op.seq IS NULL OR (payee IS DISTINCT FROM who AND (business IS NULL OR NOT
+        (webos_business.owns(business,who) OR webos_business.allowed(business,business,who,'bookkeep')))) THEN
+        RAISE EXCEPTION 'Incoming transfer unavailable to this account' USING ERRCODE='42501';
+    END IF;
+    IF EXISTS(SELECT FROM webos_ledger.operations WHERE related=ref AND kind='reversal' AND status='posted') THEN
+        RAISE EXCEPTION 'This transfer has a posted reversal' USING ERRCODE='WF409';
+    END IF;
+    RETURN op;
+END $$;
+
+CREATE FUNCTION webos_invoice.cc_payment(a webos_invoice.cc_allocation,o webos_ledger.operations) RETURNS jsonb
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT jsonb_build_object('id','cc_'||a.id::text,'number','CC-'||a.id::text,'date',a.day,
+        'amount',trim_scale(a.face_minor/100.0),'method','CodiCoin','note',a.terms,
+        'createdAt',floor(extract(epoch FROM a.recorded_at)*1000)::bigint,
+        'ccSettlement',jsonb_build_object('reference',o.reference,'principal',a.principal::text,
+            'transferPrincipal',o.amount::text,'payerFee',o.transfer_fee::text,
+            'payer',o.subject,'recipient',webos_ledger.receipt(o)->>'recipient','transferTime',o.finished_at),
+        'receiptSnapshot',jsonb_strip_nulls(jsonb_build_object('currency',a.currency,'invoiceNumber',a.number,
+            'total',trim_scale(a.invoice_total/100.0),'paid',trim_scale(a.paid_through/100.0),
+            'balance',trim_scale((a.invoice_total-a.paid_through)/100.0),'issuer',a.issuer)))
+$$;
+
+CREATE FUNCTION webos_invoice.cc_status(ref text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_files.require_app_project('invoicing/1-json-1','read'); op webos_ledger.operations; used numeric;
+BEGIN
+    op:=webos_invoice.incoming_transfer(who,ref);
+    SELECT coalesce(sum(principal),0) INTO used FROM webos_invoice.cc_allocation WHERE operation=op.seq;
+    RETURN webos_ledger.receipt(op)||jsonb_build_object('availablePrincipal',(op.amount-used)::text);
+END $$;
+
+-- Native exports can be reopened by their recipients. The issued receipt
+-- keeps its facts in another copy, and a new project cannot spend it again.
+CREATE FUNCTION webos_invoice.check_cc_receipts() RETURNS trigger
+LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+DECLARE doc jsonb; accepted jsonb; expected_count integer; found_count integer;
+BEGIN
+    IF NEW.codec IS DISTINCT FROM 'invoicing/1-json-1' THEN RETURN NEW; END IF;
+    doc:=webos_invoice.read_native(NEW.subject,NEW.id,NEW.ordinal);
+    SELECT count(*) INTO expected_count FROM webos_invoice.cc_allocation
+        WHERE (owner_subject,item)=(NEW.subject,NEW.id);
+    IF expected_count=0 AND NOT jsonb_path_exists(doc,'$.backup.docs.*[*].payments[*].ccSettlement')
+        AND NOT jsonb_path_exists(doc,'$.backup.docs.*[*].trashedPayments[*].ccSettlement') THEN RETURN NEW; END IF;
+    IF EXISTS(SELECT FROM webos_invoice.documents(doc) d
+          CROSS JOIN LATERAL jsonb_array_elements(coalesce(d.body->'trashedPayments','[]')) p WHERE p ? 'ccSettlement') THEN
+        RAISE EXCEPTION 'A confirmed CodiCoin settlement cannot be moved to the trash' USING ERRCODE='WF409';
+    END IF;
+    found_count:=0;
+    FOR accepted IN SELECT jsonb_build_object('invoice',d.body->>'id','currency',coalesce(d.body->>'currency','USD'),
+        'number',d.body->>'number','status',d.body->>'status','available',d.body->>'deletedAt' IS NULL,'payment',p)
+        FROM webos_invoice.documents(doc) d CROSS JOIN LATERAL jsonb_array_elements(d.body->'payments') p
+        WHERE p ? 'ccSettlement' LOOP
+        IF NOT EXISTS(SELECT FROM webos_invoice.cc_allocation a JOIN webos_ledger.operations o ON o.seq=a.operation
+            WHERE 'cc_'||a.id::text=accepted#>>'{payment,id}' AND a.invoice=accepted->>'invoice' AND a.currency=accepted->>'currency'
+              AND a.number=accepted->>'number' AND accepted->>'status'='sent' AND accepted->'available'='true'
+              AND webos_invoice.cc_payment(a,o)=accepted->'payment') THEN
+            RAISE EXCEPTION 'Preserve the confirmed CodiCoin receipt with its issued invoice' USING ERRCODE='WF409';
+        END IF;
+        IF EXISTS(SELECT FROM webos_invoice.cc_allocation a WHERE a.id=substr(accepted#>>'{payment,id}',4)::uuid
+                  AND (a.owner_subject,a.item)=(NEW.subject,NEW.id)) THEN found_count:=found_count+1; END IF;
+    END LOOP;
+    IF found_count<>expected_count THEN
+        RAISE EXCEPTION 'Keep the confirmed CodiCoin settlement in the original invoice book' USING ERRCODE='WF409';
+    END IF;
+    RETURN NEW;
+END $$;
+CREATE TRIGGER check_invoice_cc_receipts AFTER INSERT ON webos_files.revision
+FOR EACH ROW WHEN (NEW.codec='invoicing/1-json-1') EXECUTE FUNCTION webos_invoice.check_cc_receipts();
+
+CREATE FUNCTION webos_invoice.apply_cc(names text[],project uuid,expected text,invoice_id text,ref text,
+    units bigint,face numeric,agreed text) RETURNS text
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog SET jit=off AS $$
+DECLARE who text:=webos_files.require_app_project('invoicing/1-json-1','replace');
+    op webos_ledger.operations; source record; prior webos_invoice.cc_allocation; doc jsonb; d record;
+    curr text; cents bigint; applied bigint; total_minor bigint; matching jsonb; saved record; next_bytes bytea; denom text; payee text;
+BEGIN
+    IF units IS NULL OR units<=0 OR face IS NULL OR face<=0 OR agreed IS NULL OR length(agreed) NOT BETWEEN 1 AND 600 OR agreed<>btrim(agreed) THEN
+        RAISE EXCEPTION 'Enter positive principal, agreed invoice value and settlement terms' USING ERRCODE='22023';
+    END IF;
+    PERFORM pg_advisory_xact_lock(4831,0);
+    op:=webos_invoice.incoming_transfer(who,ref);
+    SELECT * INTO source FROM webos_invoice.routing_book(who,'invoicing/1-json-1',names,project);
+    IF source.id IS NULL OR NOT EXISTS(SELECT FROM webos_files.revision r WHERE
+        (r.subject,r.id,r.ordinal,r.codec)=(who,source.id,source.ordinal,'invoicing/1-json-1')) THEN
+        RAISE EXCEPTION 'Open a saved Invoicing project' USING ERRCODE='WF404';
+    END IF;
+    payee:=webos_ledger.receipt(op)->>'recipient';
+    IF starts_with(payee,'party:') AND NOT EXISTS(SELECT FROM webos_teams.project p WHERE
+        (p.owner_subject,p.item,p.kind,p.business)=(who,source.id,'invoicing',substr(payee,7)::uuid)) THEN
+        RAISE EXCEPTION 'Choose an invoice book belonging to the receiving organization' USING ERRCODE='42501';
+    END IF;
+    curr:=source.id::text||'.'||source.ordinal;
+    doc:=webos_invoice.read_native(who,source.id,source.ordinal);
+    SELECT * INTO d FROM webos_invoice.documents(doc) WHERE body->>'id'=invoice_id;
+    IF NOT FOUND OR d.body->>'kind'<>'invoice' OR d.body->>'status'<>'sent' OR d.body->>'deletedAt' IS NOT NULL THEN
+        RAISE EXCEPTION 'Choose an issued invoice from this book' USING ERRCODE='22023';
+    END IF;
+    denom:=coalesce(d.body->>'currency','USD');
+    cents:=webos_invoice.minor_units(to_jsonb(face),denom);
+    SELECT * INTO prior FROM webos_invoice.cc_allocation WHERE
+        (operation,owner_subject,item,invoice)=(op.seq,who,source.id,invoice_id);
+    IF FOUND THEN
+        IF (prior.principal,prior.face_minor,prior.terms) IS DISTINCT FROM (units,cents,agreed) THEN
+            RAISE EXCEPTION 'This transfer already has a different allocation to this invoice' USING ERRCODE='WF409';
+        END IF;
+        RETURN curr;
+    END IF;
+    IF expected IS DISTINCT FROM curr THEN RAISE EXCEPTION 'Reopen the latest invoice book' USING ERRCODE='WF409'; END IF;
+    IF EXISTS(SELECT FROM webos_teams.working_copy WHERE (worker,item)=(who,source.id))
+       OR EXISTS(SELECT FROM jsonb_array_elements(d.body->'payments') p WHERE p#>>'{ccSettlement,reference}'=ref) THEN
+        RAISE EXCEPTION 'Use the original invoice book to apply this transfer' USING ERRCODE='WF409';
+    END IF;
+    IF (SELECT coalesce(sum(principal),0) FROM webos_invoice.cc_allocation WHERE operation=op.seq)+units>op.amount THEN
+        RAISE EXCEPTION 'The allocation exceeds the remaining transfer principal' USING ERRCODE='WF409';
+    END IF;
+    SELECT total INTO total_minor FROM webos_invoice.amounts(d.body);
+    SELECT coalesce(sum(webos_invoice.minor_units(p->'amount',denom)),0) INTO applied
+        FROM jsonb_array_elements(d.body->'payments') p;
+    IF cents>total_minor-applied THEN RAISE EXCEPTION 'The agreed amount exceeds the remaining invoice balance' USING ERRCODE='WF409'; END IF;
+    IF webos_invoice.civil_day(d.body->>'issueDate')>(now() AT TIME ZONE 'UTC')::date THEN
+        RAISE EXCEPTION 'The issue date of this invoice is still in the future' USING ERRCODE='22023';
+    END IF;
+    INSERT INTO webos_invoice.cc_allocation(operation,owner_subject,item,invoice,number,currency,principal,face_minor,
+        terms,day,invoice_total,paid_through,issuer) VALUES(op.seq,who,source.id,invoice_id,d.body->>'number',denom,
+        units,cents,agreed,(now() AT TIME ZONE 'UTC')::date,total_minor,applied+cents,d.body->'issuer') RETURNING * INTO prior;
+    matching:=webos_invoice.cc_payment(prior,op);
+    doc:=jsonb_set(doc,ARRAY['backup','docs',d.year,(d.slot-1)::text,'payments'],(d.body->'payments')||jsonb_build_array(matching));
+    next_bytes:=convert_to(doc::text,'UTF8');
+    IF project IS NOT NULL THEN
+        SELECT * INTO STRICT saved FROM webos_invoice.save_project(project,source.title,expected,next_bytes);
+        RETURN saved.revision;
+    END IF;
+    SELECT * INTO STRICT saved FROM webos_files.accept_file(names,source.digest,next_bytes,encode(sha256(next_bytes),'hex'),expected);
+    RETURN saved.id::text||'.'||saved.ordinal;
+END $$;
+
+-- Existing bank routes continue to recognize invoice issue, cash receipts,
+-- and true cash refunds. The bookkeeper records the noncash consideration
+-- with the CodiCoin receipt in the designated journal account.
+ALTER FUNCTION webos_invoice.ledger_entries(jsonb,text) RENAME TO ledger_entries_with_settlements;
+CREATE FUNCTION webos_invoice.ledger_entries(doc jsonb,currency_code text)
+RETURNS TABLE(entry_key text,invoice_key text,kind text,day date,amount bigint,taxes bigint,signature text,
+              retired boolean,correction_day date,reference text)
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT e.* FROM webos_invoice.ledger_entries_with_settlements(doc,currency_code) e
+    WHERE NOT EXISTS (
+        SELECT FROM webos_invoice.documents(doc) d CROSS JOIN LATERAL jsonb_array_elements(d.body->'payments') p
+        WHERE p ? 'ccSettlement' AND e.entry_key='receipt:'||(d.body->>'id')||':'||(p->>'id')
+    )
+$$;
+REVOKE ALL ON FUNCTION webos_invoice.ledger_entries(jsonb,text) FROM PUBLIC;
+
+REVOKE ALL ON FUNCTION webos_invoice.incoming_transfer(text,text),webos_invoice.cc_payment(webos_invoice.cc_allocation,webos_ledger.operations),
+    webos_invoice.check_cc_receipts(),webos_invoice.cc_status(text),webos_invoice.apply_cc(text[],uuid,text,text,text,bigint,numeric,text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION webos_invoice.cc_status(text),webos_invoice.apply_cc(text[],uuid,text,text,text,bigint,numeric,text) TO :"files_role";
+COMMIT;

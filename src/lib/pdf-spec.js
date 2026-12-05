@@ -10,7 +10,7 @@ import { issuerSettings } from './locations.js';
  * (lib/i18n.js); the renderer just draws strings.
  */
 
-import { fmtMoney, docTotals, lineTotal, isRefund, formatQty, receiptTotals } from './money.js';
+import { fmtMoney, docTotals, lineTotal, isRefund, formatQty, receiptTotals, ccAmount } from './money.js';
 import { fmtDateLocale } from './dates.js';
 import { docStatus, dueDateFor } from './doc.js';
 import { docPaymentInstructions } from './paylink.js';
@@ -157,8 +157,11 @@ export function docSpec(doc, client, settings, { today = null, payLink = null } 
       value: pdfMoney(t.deposit, doc.currency),
       strong: true,
     },
-    isInvoice && Math.abs(t.paid) > 0.005 && {
-      label: tr('paid'), value: pdfMoney(-t.paid, doc.currency),
+    isInvoice && Math.abs(t.paid - t.ccApplied) > 0.005 && {
+      label: tr('paid'), value: pdfMoney(t.ccApplied - t.paid, doc.currency),
+    },
+    isInvoice && t.ccApplied > 0.005 && {
+      label: tr('ccApplied'), value: pdfMoney(-t.ccApplied, doc.currency),
     },
     isInvoice && Math.abs(t.paid) > 0.005 && {
       label: tr('balanceDue'), value: pdfMoney(t.balance, doc.currency), strong: true,
@@ -249,10 +252,11 @@ export function receiptSpec(payment, doc, client, settings) {
   const lang = docLang(doc, client);
   const tr = translator(lang);
   const refund = isRefund(payment);
+  const cc = payment.ccSettlement;
   return {
     ...shell(settings, tr),
     filename: payment.number || 'receipt',
-    kind: tr(refund ? 'refundReceipt' : 'receipt'),
+    kind: tr(cc ? 'ccSettlement' : refund ? 'refundReceipt' : 'receipt'),
     number: payment.number || '',
     party: clientBlock(client, tr(refund ? 'refundedTo' : 'receivedFrom'), tr),
     dates: [
@@ -261,11 +265,14 @@ export function receiptSpec(payment, doc, client, settings) {
     ],
     amount: {
       label: tr(refund ? 'amountRefunded' : 'amountReceived'),
-      value: pdfMoney(Math.abs(Number(payment.amount) || 0), t.currency),
-      sub: lines(payment.method ? `${tr('via')} ${payment.method}` : '', payment.note),
+      value: cc ? ccAmount(cc.principal, lang) : pdfMoney(Math.abs(Number(payment.amount) || 0), t.currency),
+      sub: cc
+        ? lines(tr('ledgerReference')+' '+cc.reference, tr('payerTransferFee')+' '+ccAmount(cc.payerFee, lang), payment.note)
+        : lines(payment.method ? `${tr('via')} ${payment.method}` : '', payment.note),
     },
     totals: [
       { label: tr('invoiceTotal'), value: pdfMoney(t.total, t.currency) },
+      ...(cc ? [{ label: tr('invoiceApplied'), value: pdfMoney(payment.amount, t.currency) }] : []),
       { label: tr('paidToDate'), value: pdfMoney(t.paid, t.currency) },
       { label: tr('balance'), value: pdfMoney(t.balance, t.currency), strong: true },
     ],

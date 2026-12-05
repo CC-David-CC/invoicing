@@ -73,12 +73,54 @@ def project_request(store, principal, request):
     return receipt(row)
 
 
+def cc_settlement(store, principal, request):
+    op = request['operation']
+    selector = 'project' if 'project' in request else 'path'
+    fields = ('resource', 'operation', 'reference')
+    if op == 'cc-apply':
+        fields += (selector, 'revision', 'invoice', 'principal', 'value', 'terms')
+    exact(request, fields)
+    reference = request['reference']
+    if not isinstance(reference, str) or not re.fullmatch(r'transfer:[a-f0-9]{64}', reference):
+        raise Denied('Paste the transfer reference from Ledger')
+    if op == 'cc-status':
+        with store.tree(principal) as db:
+            result, = db.execute('SELECT webos_invoice.cc_status(%s)', (reference,)).fetchone()
+        return result
+
+    catalog = selector == 'project'
+    project = identifier(request['project']) if catalog else None
+    path = None if catalog else list(parts(request['path']))
+    revision = request['revision']
+    if catalog:
+        project_revision(project, revision)
+    elif not isinstance(revision, str) or not re.fullmatch(r'[a-f0-9-]{36}\.[1-9][0-9]{0,18}', revision):
+        raise Denied('Expected the accepted project revision')
+    invoice, principal_cc, value, terms = (request[key] for key in ('invoice', 'principal', 'value', 'terms'))
+    if not isinstance(invoice, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', invoice):
+        raise Denied('Choose an issued invoice')
+    if (not isinstance(principal_cc, str) or not re.fullmatch(r'[1-9][0-9]{0,18}', principal_cc)
+            or int(principal_cc) > 9000000000000000000):
+        raise Denied('Enter the whole CC principal applied to the invoice')
+    if not isinstance(value, str) or not re.fullmatch(r'[0-9]{1,14}(?:\.[0-9]{1,2})?', value):
+        raise Denied('Enter the amount applied in the invoice currency')
+    if not isinstance(terms, str) or not 1 <= len(terms) <= 600 or terms != terms.strip():
+        raise Denied('Enter the settlement terms')
+    with store.mutation(principal) as db:
+        accepted, = db.execute('SELECT webos_invoice.apply_cc(%s,%s,%s,%s,%s,%s,%s::numeric,%s)',
+                               (path, project, revision, invoice, reference, int(principal_cc), value, terms)).fetchone()
+    notify(store, principal)
+    return {'acceptedRevision': accepted}
+
+
 def dispatch(store, principal, request):
     if principal.kind != 'registered' or request.get('resource') != 'invoicing':
         raise Denied('Sign in for managed invoice books')
     operation = request.get('operation')
     if not isinstance(operation, str):
         raise Denied('Expected an Invoicing command')
+    if operation in ('cc-status', 'cc-apply'):
+        return cc_settlement(store, principal, request)
     if operation in PROJECT_FIELDS:
         return project_request(store, principal, request)
     if operation in TEAM_FIELDS or operation in TEAM_CATALOG_FIELDS:

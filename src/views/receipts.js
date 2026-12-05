@@ -5,7 +5,7 @@ import { openModal, confirmDialog } from '../ui/modal.js';
 import { emptyState, download, keepFocus } from '../ui/bits.js';
 import { receiptHTML } from '../ui/paper.js';
 import { store, TRASH_DAYS } from '../lib/store.js';
-import { fmtMoney, isRefund } from '../lib/money.js';
+import { ccAmount, fmtMoney, isRefund } from '../lib/money.js';
 import { fmtDate } from '../lib/dates.js';
 import { paymentRows, paymentsCsv } from '../lib/acct-csv.js';
 import { savePdf } from '../ui/pdf-action.js';
@@ -26,7 +26,7 @@ export function openReceiptModal(payment, doc) {
   });
 
   const modal = openModal({
-    title: `${isRefund(payment) ? 'Refund receipt' : 'Receipt'} ${payment.number}`,
+    title: `${payment.ccSettlement ? 'CodiCoin settlement' : isRefund(payment) ? 'Refund receipt' : 'Receipt'} ${payment.number}`,
     wide: true,
     content: el('div', {},
       paper,
@@ -49,7 +49,7 @@ export function openReceiptModal(payment, doc) {
         el('a.btn.btn-ghost', { href: `#/doc/${doc.id}`, onclick: () => modal.close() }, `View ${doc.number}`),
         // Printing and saving a receipt work offline; deleting the payment
         // behind it does not, so it is left out rather than refused.
-        !store.readOnly && el('button.btn.btn-danger', {
+        !store.readOnly && !payment.ccSettlement && el('button.btn.btn-danger', {
           html: icon('trash', 15, 1.6),
           onclick: async () => {
             const back = isRefund(payment);
@@ -153,7 +153,7 @@ export function receiptsView() {
             el('span.doc-row-client', {}, client ? (client.company || client.name || 'Client') : 'No client')),
           el('span.doc-row-sub', {}, `${back ? 'Refund · ' : ''}${fmtDate(payment.date)} · ${doc.number}${payment.method ? ` · ${payment.method}` : ''}`)),
         el('span.doc-row-end', {},
-          el(`span.doc-row-amount${back ? '.refunded' : ''}`, {}, fmtMoney(payment.amount, doc.currency))));
+          el(`span.doc-row-amount${back ? '.refunded' : ''}`, {}, payment.ccSettlement ? ccAmount(payment.ccSettlement.principal) : fmtMoney(payment.amount, doc.currency))));
     })));
     restoreFocus();
   }

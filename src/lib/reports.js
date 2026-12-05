@@ -251,6 +251,7 @@ export function reportFor(docs, clients, period, { baseCurrency = '' } = {}) {
       : (a?.date || '') > (b?.date || '') ? 1 : (a?.createdAt || 0) - (b?.createdAt || 0)));
     let cumPaid = 0;
     for (const p of paymentsInOrder) {
+      if (p.ccSettlement) continue;
       const amount = Number(p?.amount) || 0;
       const prevPaid = cumPaid;
       cumPaid += amount;

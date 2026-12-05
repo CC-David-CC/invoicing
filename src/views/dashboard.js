@@ -55,6 +55,7 @@ export function dashboardView({ navigate }) {
       .flatMap(d => {
         const today = todayFor(d);
         return (d.payments || []).filter(payment => {
+          if (payment.ccSettlement) return false;
           const days = daysBetween(payment.date, today);
           return days >= 0 && days <= 30;
         }).map(payment => ({ ...payment, currency: d.currency }));

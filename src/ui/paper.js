@@ -11,7 +11,7 @@ import { issuerSettings } from '../lib/locations.js';
  */
 
 import { esc, round2 } from '../lib/util.js';
-import { fmtMoney, docTotals, lineTotal, isRefund, formatQty, receiptTotals } from '../lib/money.js';
+import { fmtMoney, docTotals, lineTotal, isRefund, formatQty, receiptTotals, ccAmount } from '../lib/money.js';
 import { fmtDateLocale } from '../lib/dates.js';
 import { docStatus, dueDateFor } from '../lib/doc.js';
 import { docPaymentInstructions } from '../lib/paylink.js';
@@ -146,7 +146,8 @@ export function paperHTML(doc, client, settings, { payLink = null, today = null 
     // can be negative once a payment is deleted out from under its refund,
     // and hiding the rows then would print a total the client no longer
     // owes. Matches the PDF (docSpec), which is the same paper as a file.
-    isInvoice && Math.abs(t.paid) > 0.005 && [tr('paid'), -t.paid, false],
+    isInvoice && Math.abs(t.paid - t.ccApplied) > 0.005 && [tr('paid'), t.ccApplied - t.paid, false],
+    isInvoice && t.ccApplied > 0.005 && [tr('ccApplied'), -t.ccApplied, false],
     isInvoice && Math.abs(t.paid) > 0.005 && [tr('balanceDue'), t.balance, true],
   ].filter(Boolean).map(([label, amount, strong]) => `
     <div class="paper-trow${strong ? ' strong' : ''}"${strong ? tint('border-top-color', brand) : ''}>
@@ -357,11 +358,12 @@ export function receiptHTML(payment, doc, client, settings) {
   const tr = translator(lang);
   const brand = brandColorOf(settings);
   const refund = isRefund(payment);
+  const cc = payment.ccSettlement;
   return `
   <div class="paper-head">
     ${bizBlock(settings, tr)}
     <div class="paper-id">
-      <div class="paper-kind"${tint('color', brand)}>${esc(tr(refund ? 'refundReceipt' : 'receipt'))}</div>
+      <div class="paper-kind"${tint('color', brand)}>${esc(tr(cc ? 'ccSettlement' : refund ? 'refundReceipt' : 'receipt'))}</div>
       <div class="paper-number">${esc(payment.number || '')}</div>
     </div>
   </div>
@@ -379,12 +381,15 @@ export function receiptHTML(payment, doc, client, settings) {
   </div>
   <div class="receipt-amount">
     <div class="paper-label">${esc(tr(refund ? 'amountRefunded' : 'amountReceived'))}</div>
-    <div class="receipt-big">${fmtMoney(Math.abs(Number(payment.amount) || 0), t.currency)}</div>
-    ${payment.method ? `<div class="paper-sub">${esc(tr('via'))} ${esc(payment.method)}</div>` : ''}
+    <div class="receipt-big">${cc ? esc(ccAmount(cc.principal, lang)) : fmtMoney(Math.abs(Number(payment.amount) || 0), t.currency)}</div>
+    ${cc ? `<div class="paper-sub">${esc(tr('ledgerReference'))} ${esc(cc.reference)}</div>
+      <div class="paper-sub">${esc(tr('payerTransferFee'))} ${esc(ccAmount(cc.payerFee, lang))}</div>`
+      : payment.method ? `<div class="paper-sub">${esc(tr('via'))} ${esc(payment.method)}</div>` : ''}
     ${payment.note ? `<div class="paper-sub">${multiline(payment.note)}</div>` : ''}
   </div>
   <div class="paper-totals" style="margin-inline-start:auto">
     <div class="paper-trow"><span>${esc(tr('invoiceTotal'))}</span><span class="num">${fmtMoney(t.total, t.currency)}</span></div>
+    ${cc ? `<div class="paper-trow"><span>${esc(tr('invoiceApplied'))}</span><span class="num">${fmtMoney(payment.amount, t.currency)}</span></div>` : ''}
     <div class="paper-trow"><span>${esc(tr('paidToDate'))}</span><span class="num">${fmtMoney(t.paid, t.currency)}</span></div>
     <div class="paper-trow strong"${tint('border-top-color', brand)}><span>${esc(tr('balance'))}</span><span class="num">${fmtMoney(t.balance, t.currency)}</span></div>
   </div>`;

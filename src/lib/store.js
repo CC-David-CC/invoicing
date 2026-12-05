@@ -1149,7 +1149,7 @@ class Store extends EventTarget {
     const doc = this.doc(docId);
     if (!doc) return;
     const payment = (doc.payments || []).find((p) => p.id === paymentId);
-    if (!payment) return;
+    if (!payment || payment.ccSettlement) return;
     await this.saveDoc({
       ...doc,
       payments: (doc.payments || []).filter((p) => p.id !== paymentId),

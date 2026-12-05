@@ -342,10 +342,142 @@ function installLedger(view,host,context,signal) {
   }
 }
 
+async function applyCcSettlement({files, path, project, acceptedRevision, dirty}, {invoice, reference, principal, value, terms}) {
+  if (dirty) throw Error('Save the invoice book before applying the settlement.');
+  const result=await files.request('cc-apply',{resource:manifest.id,...bookSelector({path,project}),
+    revision:acceptedRevision,invoice,reference,principal,value,terms});
+  return result.acceptedRevision;
+}
+
+function installCcSettlement(view,context,signal) {
+  const launch=button('CodiCoin settlements',open);
+  view.element.querySelector('.binary-studio-tools').append(launch);
+
+  async function open() {
+    if (view.element.querySelector('.invoice-cc-settlement')) return;
+    const dialog=element('dialog');
+    dialog.className='invoice-cc-settlement';
+    dialog.setAttribute('aria-label','CodiCoin settlements');
+    dialog.style.cssText='max-width:90vw;max-height:85dvh;overflow:auto;overflow-wrap:anywhere';
+    const form=element('form'), invoice=element('select'), transfer=element('input');
+    const principal=element('input'), value=element('input'), terms=element('textarea');
+    const details=element('p'), status=element('p');
+    status.setAttribute('role','status');
+    transfer.required=true;
+    transfer.maxLength=73;
+    transfer.autocomplete='off';
+    principal.inputMode='numeric';
+    principal.maxLength=19;
+    principal.required=true;
+    value.inputMode='decimal';
+    value.maxLength=17;
+    value.required=true;
+    terms.required=true;
+    terms.maxLength=600;
+    terms.rows=3;
+    let reviewed=null, book=null;
+    const coins=value=>BigInt(value).toLocaleString()+' CC';
+    const review=button('Review Ledger receipt',()=>void run(async()=>{
+      const reference=transfer.value.trim();
+      if (!/^transfer:[a-f0-9]{64}$/.test(reference)) throw Error('Paste the transfer reference from Ledger.');
+      reviewed=null;
+      details.textContent='';
+      const receipt=await context.files.request('cc-status',{resource:manifest.id,reference});
+      reviewed=receipt;
+      principal.value=receipt.availablePrincipal==='0' ? '' : receipt.availablePrincipal;
+      details.textContent='Received '+coins(receipt.amount)+' on '+new Date(receipt.finishedAt*1000).toISOString().slice(0,10)
+        +'. Payer’s fee '+coins(receipt.fee)+'. Available to apply '+coins(receipt.availablePrincipal)+'.'
+        +(receipt.purpose?' '+receipt.purpose:'');
+    }));
+    const apply=element('button','Apply settlement');
+    apply.type='submit';
+    const close=button('Close',end);
+    const chosen=label('Amount applied in invoice currency',value);
+    const updateCurrency=()=>{
+      const denom=invoice.selectedOptions[0]?.dataset.currency;
+      chosen.firstChild.textContent='Amount applied in '+(denom||'invoice currency')+' ';
+    };
+    invoice.onchange=()=>{updateCurrency();enabled();};
+    form.style.cssText='display:grid;gap:.55rem';
+    form.append(label('Issued invoice',invoice),label('Ledger transfer reference',transfer),review,details,
+      label('CC principal applied',principal),chosen,label('Agreed settlement terms',terms),apply);
+    dialog.append(element('h2','CodiCoin settlements'),form,status,close);
+    view.element.append(dialog);
+    dialog.showModal();
+    signal.addEventListener('abort',end,{once:true});
+    dialog.addEventListener('close',end,{once:true});
+    function end() {
+      signal.removeEventListener('abort',end);
+      dialog.remove();
+      if (!signal.aborted) launch.focus();
+    }
+    const enabled=()=>{
+      review.disabled=form.inert||!book;
+      apply.disabled=form.inert||!book||!invoice.value||reviewed?.reference!==transfer.value.trim();
+    };
+    transfer.oninput=()=>{
+      reviewed=null;
+      details.textContent='';
+      status.textContent='';
+      enabled();
+    };
+    async function run(task) {
+      if (form.inert||!dialog.open||signal.aborted||!context.valid()) return;
+      form.inert=true;
+      enabled();
+      status.textContent='';
+      try {await task();}
+      catch (error) {if (dialog.isConnected&&!signal.aborted) status.textContent=error.message;}
+      finally {form.inert=false;enabled();}
+    }
+    form.onsubmit=event=>{
+      event.preventDefault();
+      void run(async()=>{
+        if (reviewed?.reference!==transfer.value.trim()) throw Error('Review the confirmed Ledger receipt first.');
+        const current=view.inspect();
+        if (current.dirty||current.project!==book.project||current.path!==book.path||current.acceptedRevision!==book.acceptedRevision) {
+          throw Error('Save the invoice book and reopen CodiCoin settlements.');
+        }
+        const input={invoice:invoice.value,reference:reviewed.reference,principal:principal.value.trim(),
+          value:value.value.trim(),terms:terms.value.trim()};
+        const applied=await view.element.querySelector('iframe').runSavedProjectCommand(input);
+        if (!applied) throw Error('Save the invoice book before applying the settlement.');
+        book=view.inspect();
+        status.textContent='CodiCoin settlement saved. Open the invoice to view its balance and receipt.';
+      });
+    };
+    enabled();
+    await run(async()=>{
+      book=view.inspect();
+      if (book.dirty||!(book.path||book.project)||!book.acceptedRevision) {
+        book=null;
+        throw Error('Open a saved invoice book first.');
+      }
+      const saved=book.project
+        ? await readProject(projectStore,context.files,book.project,book.acceptedRevision)
+        : await readNamed(context.files,book.path,signal);
+      if (saved.revision!==book.acceptedRevision) {
+        book=null;
+        throw Error('Reopen the latest invoice book.');
+      }
+      const docs=Object.values(saved.document.backup.docs).flat()
+        .filter(doc=>doc.kind==='invoice'&&doc.status==='sent'&&!doc.deletedAt);
+      for (const doc of docs) {
+        const currency=doc.currency||'USD';
+        const option=new Option(doc.number+' · '+currency,doc.id);
+        option.dataset.currency=currency;
+        invoice.append(option);
+      }
+      if (!invoice.options.length) throw Error('This book has no issued invoices.');
+      updateCurrency();
+    });
+  }
+}
+
 export function mount(host) {
   const view=mountBinaryStudio(host, {
     name:manifest.name,extension:manifest.extension,openExtensions:[manifest.extension],
-    browserSession:true,scopedStorage:true,projectStore,
+    browserSession:true,scopedStorage:true,projectStore,savedProjectCommand:applyCcSettlement,
   });
   if (host.session().public.kind!=='registered') return view;
   const controller=new AbortController();
@@ -359,6 +491,7 @@ export function mount(host) {
     if (controller.signal.aborted) return;
     installBilling(view,host,context,controller.signal);
     installLedger(view,host,context,controller.signal);
+    installCcSettlement(view,context,controller.signal);
   }).catch(error=>{
     if (!controller.signal.aborted && ![403,404].includes(error.status)) console.warn('Invoicing team controls unavailable.',error.message);
   });

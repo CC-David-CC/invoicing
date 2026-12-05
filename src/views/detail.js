@@ -9,7 +9,7 @@ import {
 } from '../lib/store.js';
 import { uid, fileSize } from '../lib/util.js';
 import { docStatus, isWrittenOff, dueDateFor } from '../lib/doc.js';
-import { docTotals, fmtMoney, isRefund, refundableTotal, fxRateFor, inBase } from '../lib/money.js';
+import { docTotals, fmtMoney, isRefund, refundableTotal, fxRateFor, inBase, ccAmount } from '../lib/money.js';
 import { fmtDate, freqLabel, isISODate, MIN_DATE, MAX_DATE } from '../lib/dates.js';
 import { lateFeePolicy, lateFeeAmount, lateFeeItemName, balanceWithLateFee } from '../lib/latefee.js';
 import { overdueAmount } from '../lib/aging.js';
@@ -240,7 +240,7 @@ export function detailView({ navigate, params }) {
         });
       }, { secondary: true });
     }
-    add('Delete', 'trash', async () => {
+    if (t.ccApplied === 0) add('Delete', 'trash', async () => {
       const ok = await confirmDialog({
         title: `Delete ${doc.number}?`,
         message: `It moves to the trash, with its payments and receipts, and is recoverable for ${TRASH_DAYS} days.`,
@@ -328,17 +328,20 @@ export function detailView({ navigate, params }) {
         payments.length
           ? el('div.pay-list', {}, payments.map((p) => {
             const back = isRefund(p);
+            const cc = p.ccSettlement;
+            const amount = cc ? ccAmount(cc.principal) : fmtMoney(p.amount, doc.currency);
+            const caption = cc ? fmtMoney(p.amount, doc.currency)+' applied' : p.number;
             return el('button.pay-row', {
               type: 'button',
               onclick: () => openReceiptModal(p, doc),
-              'aria-label': `${back ? 'Refund receipt' : 'Receipt'} ${p.number}, ${fmtMoney(Math.abs(p.amount), doc.currency)} on ${fmtDate(p.date)}`,
+              'aria-label': `${cc ? 'CodiCoin settlement' : back ? 'Refund receipt' : 'Receipt'} ${p.number}, ${cc ? amount : fmtMoney(Math.abs(p.amount), doc.currency)} on ${fmtDate(p.date)}`,
             },
               el(`span.pay-ic${back ? '.refund' : ''}`, { html: icon(back ? 'undo' : 'receipt', 15, 1.6) }),
               el('span.pay-main', {},
                 el('span.pay-title', {},
-                  fmtMoney(p.amount, doc.currency),
+                  amount,
                   back ? el('span.status-chip.small.tone-warn.pay-tag', {}, 'Refund') : null),
-                el('span.pay-sub', {}, `${fmtDate(p.date)}${p.method ? ` · ${p.method}` : ''} · ${p.number}`)),
+                el('span.pay-sub', {}, `${fmtDate(p.date)}${p.method ? ` · ${p.method}` : ''} · ${caption}`)),
               el('span', { html: icon('chevR', 16), style: { color: 'var(--ink-3)' } }));
           }))
           : el('p.side-note', {}, status === 'draft'

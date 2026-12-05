@@ -121,7 +121,20 @@ export function isRefund(payment) {
  * net of refunds already recorded.
  */
 export function refundableTotal(doc) {
-  return round2(Math.max(0, paidTotal(doc)));
+  return round2(Math.max(0, paidTotal({payments:doc?.payments?.filter(payment=>!payment?.ccSettlement)})));
+}
+
+export function ccAmount(value, locale) {
+  return BigInt(value).toLocaleString(locale) + ' CC';
+}
+
+export function validCcSettlement(value) {
+  const units = n => typeof n === 'string' && /^[1-9][0-9]{0,18}$/.test(n);
+  return value && typeof value.reference === 'string' && /^transfer:[a-f0-9]{64}$/.test(value.reference)
+    && units(value.principal) && units(value.transferPrincipal) && BigInt(value.principal) <= BigInt(value.transferPrincipal)
+    && typeof value.payerFee === 'string' && /^(?:0|[1-9][0-9]{0,18})$/.test(value.payerFee)
+    && Number.isSafeInteger(value.transferTime) && value.transferTime >= 0
+    && [value.payer, value.recipient].every(actor => typeof actor === 'string' && /^(?:user|party):[a-f0-9-]{36}$/.test(actor));
 }
 
 /**
@@ -278,11 +291,12 @@ export function docTotals(doc) {
     deposit = Math.min(Math.max(0, deposit), Math.max(0, total));
   }
   const paid = paidTotal(doc);
+  const ccApplied = paidTotal({payments:doc?.payments?.filter(payment=>payment?.ccSettlement)});
   const balance = round2(total - paid);
   // Derived, never stored: which part of the total is due when, and how much
   // of each part has arrived. An empty list is a document with no schedule.
   const installments = scheduleRows(doc, total, paid);
-  return { subtotal, discount, taxable, tax, taxes, total, deposit, paid, balance, installments };
+  return { subtotal, discount, taxable, tax, taxes, total, deposit, paid, ccApplied, balance, installments };
 }
 
 export function captureReceipt(doc, payments) {
