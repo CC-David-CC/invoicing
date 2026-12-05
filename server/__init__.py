@@ -2,9 +2,13 @@
 import base64
 import json
 import re
+from datetime import date
 from uuid import UUID
 
-from webos_storage.policy import Denied, exact, parts
+from aiohttp import web
+import psycopg
+
+from webos_storage.policy import Denied, exact, integer, parts
 from webos_storage.team_projects import TEAM_CATALOG_FIELDS, TEAM_FIELDS, dispatch_project
 
 
@@ -14,6 +18,19 @@ PROJECT_FIELDS = {
     'project-open': ('project', 'expectedRevision'),
     'project-save': ('project', 'title', 'expectedRevision', 'data'),
 }
+ASSESSMENT_FIELDS = {
+    'assessment-list': (),
+    'assessment-open': ('target',),
+    'assessment-sources': ('town','project','revision'),
+    'assessment-create': ('target','town','project','revision','book','property','unit','liable','kind','basis',
+                          'quantity','rate','starts','ends','due'),
+    'assessment-adjust': ('target','requestId','amount','reason'),
+    'assessment-draft': ('target','project','revision'),
+    'assessment-collect': ('target','reference'),
+}
+ASSESSMENT_READS = ('assessment-list', 'assessment-open', 'assessment-sources')
+ASSESSMENT_ERRORS = {'WA403': web.HTTPForbidden, 'WA409': web.HTTPConflict, 'WA422': web.HTTPUnprocessableEntity}
+ASSESSMENT_TEXT = {'book':64, 'property':64, 'unit':64, 'kind':4, 'basis':400, 'reason':400, 'reference':128}
 
 
 def identifier(value):
@@ -38,6 +55,48 @@ def receipt(row):
 def notify(store, principal):
     if store.on_project_activity:
         store.on_project_activity(principal)
+
+
+def assessment_value(request, field):
+    value = request[field]
+    if field in ('target','town','project','requestId'):
+        return UUID(identifier(value))
+    if field == 'revision':
+        project_revision(identifier(request['project']), value)
+        return value
+    if field == 'liable':
+        if not isinstance(value, str) or not value.startswith('user:'):
+            raise Denied('Choose the liable WebOS account')
+        return 'user:' + identifier(value[5:])
+    if field in ('quantity','rate','amount'):
+        return integer(value, -90_071_992_547_409 if field == 'amount' else 1, 90_071_992_547_409)
+    if field in ('starts','ends','due'):
+        if not isinstance(value, str) or not re.fullmatch(r'[0-9]{4}-[0-9]{2}-[0-9]{2}', value):
+            raise Denied('Choose a valid assessment date')
+        try:
+            return date.fromisoformat(value)
+        except ValueError:
+            raise Denied('Choose a valid assessment date') from None
+    if field == 'unit' and value is None:
+        return None
+    if not isinstance(value, str) or value.strip() != value or not 0 < len(value) <= ASSESSMENT_TEXT[field]:
+        raise Denied('Check the town assessment form')
+    return value
+
+
+def assessment_request(store, principal, request):
+    operation = request['operation']
+    fields = ASSESSMENT_FIELDS[operation]
+    exact(request, ('resource', 'operation', *fields))
+    args = tuple(assessment_value(request, field) for field in fields)
+    function = operation.replace('-', '_')
+    parameters = ','.join('%s' for _ in fields)
+    transaction = store.tree if operation in ASSESSMENT_READS else store.mutation
+    with transaction(principal) as db:
+        result, = db.execute(f'SELECT webos_invoice.{function}({parameters})', args).fetchone()
+    if operation in ('assessment-draft','assessment-collect'):
+        notify(store, principal)
+    return result
 
 
 def project_request(store, principal, request):
@@ -119,8 +178,15 @@ def dispatch(store, principal, request):
     operation = request.get('operation')
     if not isinstance(operation, str):
         raise Denied('Expected an Invoicing command')
-    if operation in ('cc-status', 'cc-apply'):
-        return cc_settlement(store, principal, request)
+    if operation in ASSESSMENT_FIELDS or operation in ('cc-status', 'cc-apply'):
+        handler = assessment_request if operation in ASSESSMENT_FIELDS else cc_settlement
+        try:
+            return handler(store, principal, request)
+        except psycopg.Error as error:
+            public = ASSESSMENT_ERRORS.get(error.sqlstate)
+            if public is None:
+                raise
+            raise public(text=error.diag.message_primary) from error
     if operation in PROJECT_FIELDS:
         return project_request(store, principal, request)
     if operation in TEAM_FIELDS or operation in TEAM_CATALOG_FIELDS:

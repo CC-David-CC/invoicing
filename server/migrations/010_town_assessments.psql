@@ -1,0 +1,448 @@
+BEGIN;
+
+CREATE TABLE webos_invoice.assessment (
+    id uuid PRIMARY KEY,
+    business uuid NOT NULL REFERENCES webos_business.workspace,
+    assessor text NOT NULL REFERENCES webos_identity.subject,
+    liable text NOT NULL REFERENCES webos_identity.subject,
+    property_item uuid NOT NULL,
+    property_revision bigint NOT NULL REFERENCES webos_exchange.file_revision,
+    book text NOT NULL,
+    property text NOT NULL,
+    unit text,
+    place text NOT NULL,
+    kind text NOT NULL CHECK (kind IN ('rate','fee','toll')),
+    basis text NOT NULL,
+    quantity bigint NOT NULL CHECK (quantity>0),
+    rate bigint NOT NULL CHECK (rate>0),
+    starts date NOT NULL,
+    ends date NOT NULL CHECK (ends>=starts),
+    due date NOT NULL CHECK (due>=starts),
+    assessed_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    CHECK (quantity::numeric*rate<=90071992547409),
+    UNIQUE NULLS NOT DISTINCT (business,property_item,book,property,unit,liable,kind,basis,starts,ends)
+);
+CREATE TABLE webos_invoice.assessment_adjustment (
+    id uuid PRIMARY KEY,
+    assessment uuid NOT NULL REFERENCES webos_invoice.assessment,
+    amount bigint NOT NULL CHECK (amount<>0),
+    reason text NOT NULL,
+    signer text NOT NULL REFERENCES webos_identity.subject,
+    recorded_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+CREATE TABLE webos_invoice.assessment_bill (
+    assessment uuid PRIMARY KEY REFERENCES webos_invoice.assessment,
+    collector text NOT NULL REFERENCES webos_identity.subject,
+    item uuid NOT NULL,
+    invoice text NOT NULL,
+    client text NOT NULL,
+    number text NOT NULL,
+    draft bigint NOT NULL REFERENCES webos_exchange.file_revision,
+    issued bigint REFERENCES webos_exchange.file_revision,
+    voided bigint REFERENCES webos_exchange.file_revision,
+    UNIQUE(collector,item,invoice)
+);
+CREATE TABLE webos_invoice.assessment_journal (
+    allocation uuid PRIMARY KEY REFERENCES webos_invoice.cc_allocation,
+    event uuid NOT NULL UNIQUE REFERENCES webos_accounting.event
+);
+CREATE INDEX assessment_by_town ON webos_invoice.assessment(business,starts);
+CREATE INDEX assessment_by_resident ON webos_invoice.assessment(liable,starts);
+CREATE INDEX assessment_adjustment_by_assessment ON webos_invoice.assessment_adjustment(assessment);
+CREATE INDEX assessment_transfer_purposes ON webos_business.transfer_signature(purpose) WHERE purpose LIKE 'Town assessment %';
+ALTER TABLE webos_invoice.assessment ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_invoice.assessment_adjustment ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_invoice.assessment_bill ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_invoice.assessment_journal ENABLE ROW LEVEL SECURITY;
+
+CREATE OR REPLACE FUNCTION webos_invoice.issuer_valid(issuer jsonb) RETURNS boolean
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT issuer IS NULL OR issuer='null' OR coalesce((
+        jsonb_typeof(issuer)='object' AND jsonb_typeof(issuer->'id')='string'
+        AND issuer->>'id' ~ '^[A-Za-z0-9_-]{1,64}$'
+        AND jsonb_typeof(issuer->'name')='string' AND length(btrim(issuer->>'name')) BETWEEN 1 AND 120
+        AND jsonb_typeof(issuer->'address')='string' AND length(issuer->>'address')<=500
+        AND jsonb_typeof(issuer->'taxId')='string' AND length(issuer->>'taxId')<=80
+        AND issuer->>'currency'=ANY(ARRAY['USD','EUR','GBP','CAD','AUD','JPY','CHF','SEK','NOK','DKK','INR',
+            'BRL','MXN','ZAR','SGD','NZD','AED','PLN','TRY','KES','XCC'])
+        AND (issuer->>'timeZone'='UTC' OR (position('/' IN issuer->>'timeZone')>0
+            AND length(issuer->>'timeZone')<=80
+            AND EXISTS(SELECT FROM pg_timezone_names WHERE name=issuer->>'timeZone')))
+    ),false)
+$$;
+
+CREATE FUNCTION webos_invoice.assessment_staff(team uuid,who text,duty text) RETURNS boolean
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT webos_business.owns(team,who) OR webos_business.allowed(team,team,who,duty)
+$$;
+
+CREATE FUNCTION webos_invoice.assessment_access(target uuid,who text,duty text DEFAULT NULL) RETURNS webos_invoice.assessment
+LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+DECLARE a webos_invoice.assessment;
+BEGIN
+    SELECT * INTO a FROM webos_invoice.assessment WHERE id=target;
+    IF NOT FOUND OR (CASE WHEN duty IS NULL THEN NOT (
+        webos_invoice.assessment_staff(a.business,who,'manage') OR webos_invoice.assessment_staff(a.business,who,'bookkeep')
+        OR a.liable=who AND EXISTS(SELECT FROM webos_invoice.assessment_bill b WHERE b.assessment=target AND b.issued IS NOT NULL))
+        ELSE NOT webos_invoice.assessment_staff(a.business,who,duty) END) THEN
+        RAISE EXCEPTION 'Assessment unavailable to this account' USING ERRCODE='WA403'; END IF;
+    RETURN a;
+END $$;
+
+CREATE FUNCTION webos_invoice.assessment_total(target uuid) RETURNS bigint
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT a.quantity*a.rate+coalesce((SELECT sum(j.amount) FROM webos_invoice.assessment_adjustment j
+        WHERE j.assessment=a.id),0)::bigint FROM webos_invoice.assessment a WHERE a.id=target
+$$;
+
+CREATE FUNCTION webos_invoice.assessment_sources(team uuid,item_id uuid,expected text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_files.require_app_project('property-management/1-json-1','read'); edition bigint;
+BEGIN
+    IF NOT webos_invoice.assessment_staff(team,who,'manage') THEN
+        RAISE EXCEPTION 'A town assessor appointment is required' USING ERRCODE='WA403'; END IF;
+    SELECT p.ordinal INTO edition FROM webos_files.current_app_project p
+        WHERE (p.subject,p.id,p.codec)=(who,item_id,'property-management/1-json-1');
+    IF NOT FOUND OR item_id::text||'.'||edition IS DISTINCT FROM expected THEN
+        RAISE EXCEPTION 'Open the current saved Property Management project' USING ERRCODE='WA409'; END IF;
+    IF EXISTS(SELECT FROM webos_teams.working_copy c WHERE (c.worker,c.item)=(who,item_id))
+        OR EXISTS(SELECT FROM webos_teams.project p WHERE (p.owner_subject,p.item)=(who,item_id) AND p.business<>team) THEN
+        RAISE EXCEPTION 'Use an original Property Management project belonging to this town' USING ERRCODE='WA409'; END IF;
+    RETURN jsonb_build_object('places',coalesce((SELECT jsonb_agg(jsonb_build_object('book',q.book,'property',q.property,
+        'unit',q.unit,'name',q.name) ORDER BY q.name,q.book,q.property,q.unit) FROM (
+        SELECT b.local_id AS book,p.id AS property,choice.unit,concat_ws(' · ',p.name,choice.name) AS name
+        FROM webos_property.native_revision s JOIN webos_property.book b ON b.snapshot=s.snapshot
+        JOIN webos_property.property p ON p.book=b.book JOIN webos_property.record pr ON (pr.book,pr.collection,pr.id)=(p.book,'properties',p.id)
+        CROSS JOIN LATERAL (SELECT NULL::text AS unit,NULL::text AS name
+            UNION ALL SELECT u.id,coalesce(r.remainder->>'name',u.id) FROM webos_property.unit u
+            JOIN webos_property.record r ON (r.book,r.collection,r.id)=(u.book,'units',u.id)
+            WHERE (u.book,u.property)=(p.book,p.id) AND r.remainder->>'deletedAt' IS NULL) choice
+        WHERE (s.owner_subject,s.item,s.ordinal)=(who,item_id,edition) AND pr.remainder->>'deletedAt' IS NULL
+            AND length(btrim(p.name))>0) q),'[]'),
+        'persons',coalesce((SELECT jsonb_agg(jsonb_build_object('id',u.subject,'name',u.username) ORDER BY u.username)
+            FROM webos_identity.account u WHERE NOT u.disabled AND EXISTS(SELECT FROM webos_business.affiliation f
+                WHERE (f.business,f.person)=(team,u.subject) AND f.until_at IS NULL AND f.relationship IN ('resident','customer'))),'[]'));
+END $$;
+
+CREATE FUNCTION webos_invoice.assessment_create(target uuid,team uuid,item_id uuid,expected text,book_id text,
+    property_id text,unit_id text,person text,category text,description text,units bigint,price bigint,
+    first_day date,last_day date,due_day date) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text; prior webos_invoice.assessment; sources jsonb; place_name text; property_ref bigint;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    who:=webos_files.actor_for('replace');
+    IF NOT webos_invoice.assessment_staff(team,who,'manage') THEN
+        RAISE EXCEPTION 'A town assessor appointment is required' USING ERRCODE='WA403'; END IF;
+    SELECT * INTO prior FROM webos_invoice.assessment WHERE id=target;
+    IF FOUND THEN
+        IF (prior.business,prior.assessor,prior.property_item,prior.book,prior.property,prior.unit,prior.liable,prior.kind,
+            prior.basis,prior.quantity,prior.rate,prior.starts,prior.ends,prior.due) IS DISTINCT FROM
+            (team,who,item_id,book_id,property_id,unit_id,person,category,description,units,price,first_day,last_day,due_day)
+            OR NOT EXISTS(SELECT FROM webos_exchange.file_revision f WHERE f.revision=prior.property_revision
+                AND f.item::text||'.'||f.ordinal=expected) THEN
+            RAISE EXCEPTION 'This assessment reference already belongs to a different charge' USING ERRCODE='WA409'; END IF;
+        RETURN jsonb_build_object('id',target);
+    END IF;
+    IF target IS NULL OR category IS NULL OR category NOT IN ('rate','fee','toll') OR description IS NULL
+        OR length(btrim(description)) NOT BETWEEN 1 AND 400 OR units IS NULL OR price IS NULL OR units<=0 OR price<=0
+        OR units::numeric*price>90071992547409 OR first_day IS NULL OR last_day IS NULL OR due_day IS NULL
+        OR last_day<first_day OR due_day<first_day THEN
+        RAISE EXCEPTION 'Enter the charge basis, whole CC rate, quantity and assessment dates' USING ERRCODE='WA422'; END IF;
+    sources:=webos_invoice.assessment_sources(team,item_id,expected);
+    SELECT p->>'name' INTO place_name FROM jsonb_array_elements(sources->'places') p
+        WHERE (p->>'book',p->>'property',p->>'unit') IS NOT DISTINCT FROM (book_id,property_id,unit_id);
+    IF place_name IS NULL OR NOT EXISTS(SELECT FROM jsonb_array_elements(sources->'persons') p WHERE p->>'id'=person) THEN
+        RAISE EXCEPTION 'Choose a saved location and registered town resident or merchant' USING ERRCODE='WA409'; END IF;
+    PERFORM webos_teams.bind_app_project(team,item_id,expected,'property-management/1-json-1');
+    property_ref:=webos_exchange.catalog_reference('property-management/1-json-1',who,item_id,expected);
+    INSERT INTO webos_invoice.assessment(id,business,assessor,liable,property_item,property_revision,book,property,unit,place,
+        kind,basis,quantity,rate,starts,ends,due)
+    VALUES(target,team,who,person,item_id,property_ref,book_id,property_id,unit_id,place_name,category,description,units,price,
+        first_day,last_day,due_day);
+    RETURN jsonb_build_object('id',target);
+END $$;
+
+CREATE FUNCTION webos_invoice.assessment_adjust(target uuid,nonce uuid,change bigint,reason_text text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text; previous webos_invoice.assessment_adjustment; next_total numeric;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    who:=webos_files.actor_for('replace');
+    PERFORM webos_invoice.assessment_access(target,who,'manage');
+    SELECT * INTO previous FROM webos_invoice.assessment_adjustment WHERE id=nonce;
+    IF FOUND THEN
+        IF (previous.assessment,previous.amount,previous.reason,previous.signer) IS DISTINCT FROM (target,change,reason_text,who) THEN
+            RAISE EXCEPTION 'This reference belongs to a different adjustment' USING ERRCODE='WA409'; END IF;
+        RETURN jsonb_build_object('id',nonce);
+    END IF;
+    IF EXISTS(SELECT FROM webos_invoice.assessment_bill WHERE assessment=target) THEN
+        RAISE EXCEPTION 'The amount was fixed when the invoice draft was created' USING ERRCODE='WA409'; END IF;
+    next_total:=webos_invoice.assessment_total(target)::numeric+change;
+    IF nonce IS NULL OR change IS NULL OR change=0 OR next_total NOT BETWEEN 1 AND 90071992547409
+        OR reason_text IS NULL OR length(btrim(reason_text)) NOT BETWEEN 1 AND 400 THEN
+        RAISE EXCEPTION 'Give a reason and leave a positive whole CC assessment total' USING ERRCODE='WA422'; END IF;
+    INSERT INTO webos_invoice.assessment_adjustment(id,assessment,amount,reason,signer) VALUES(nonce,target,change,reason_text,who);
+    RETURN jsonb_build_object('id',nonce);
+END $$;
+
+CREATE FUNCTION webos_invoice.assessment_route(team uuid,owner_id text,item_id uuid) RETURNS webos_accounting.route
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT r.* FROM webos_teams.project p JOIN webos_accounting.route r ON (p.business,p.project)=(r.business,r.source_project)
+    WHERE (p.business,p.owner_subject,p.item,p.kind,r.source_book,r.purpose)=(team,owner_id,item_id,'invoicing','XCC','invoice')
+$$;
+
+CREATE FUNCTION webos_invoice.assessment_invoice_books(team uuid,who text) RETURNS jsonb
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT coalesce(jsonb_agg(jsonb_build_object('id',f.id,'name',f.title,'revision',f.id::text||'.'||f.ordinal)
+        ORDER BY f.title,f.id),'[]') FROM webos_teams.project p
+    JOIN webos_accounting.route r ON (r.business,r.source_project)=(p.business,p.project)
+    JOIN webos_files.current_app_project f ON (f.subject,f.id)=(p.owner_subject,p.item)
+    WHERE (p.business,p.owner_subject,p.kind,r.source_book,r.purpose,f.codec)=(team,who,'invoicing','XCC','invoice','invoicing/1-json-1')
+$$;
+
+CREATE FUNCTION webos_invoice.assessment_draft(target uuid,item_id uuid,expected text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text; a webos_invoice.assessment; prior webos_invoice.assessment_bill; edition record; accepted record;
+    doc jsonb; bill jsonb; lines jsonb; clients jsonb; path text[]; issue_day date; liable_name text;
+    purpose text:='Town assessment '||target; invoice_id text:='assessment-'||target;
+    invoice_number text:='TA-'||upper(left(replace(target::text,'-',''),12));
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    who:=webos_files.actor_for('replace');
+    a:=webos_invoice.assessment_access(target,who,'bookkeep');
+    SELECT * INTO prior FROM webos_invoice.assessment_bill WHERE assessment=target;
+    IF FOUND THEN
+        IF (prior.collector,prior.item) IS DISTINCT FROM (who,item_id) THEN
+            RAISE EXCEPTION 'This assessment already has an invoice in another book' USING ERRCODE='WA409'; END IF;
+        RETURN jsonb_build_object('number',prior.number,'invoice',prior.invoice);
+    END IF;
+    IF (webos_invoice.assessment_route(a.business,who,item_id)).route IS NULL THEN
+        RAISE EXCEPTION 'Choose the town invoice book already connected to its CC Accounting book' USING ERRCODE='WA409'; END IF;
+    SELECT * INTO STRICT edition FROM webos_invoice.open_project(item_id,expected);
+    issue_day:=(clock_timestamp() AT TIME ZONE 'UTC')::date;
+    liable_name:=webos_business.wallet_name(a.liable);
+    IF issue_day>a.due OR liable_name IS NULL THEN
+        RAISE EXCEPTION 'The liable account and invoice due date must still be current' USING ERRCODE='WA409'; END IF;
+    doc:=convert_from(edition.body,'UTF8')::jsonb;
+    IF EXISTS(SELECT FROM webos_invoice.documents(doc) d WHERE d.body->>'id'=invoice_id OR d.body->>'number'=invoice_number) THEN
+        RAISE EXCEPTION 'This invoice book already uses the assessment number' USING ERRCODE='WA409'; END IF;
+    clients:=doc#>'{backup,clients}';
+    IF NOT EXISTS(SELECT FROM jsonb_array_elements(clients) c WHERE c->>'id'='assessment-'||replace(a.liable,'user:','')) THEN
+        clients:=clients||jsonb_build_array(jsonb_build_object('id','assessment-'||replace(a.liable,'user:',''),'name',liable_name));
+        doc:=jsonb_set(doc,'{backup,clients}',clients);
+    ELSIF EXISTS(SELECT FROM jsonb_array_elements(clients) c WHERE c->>'id'='assessment-'||replace(a.liable,'user:','')
+        AND (c->>'deletedAt' IS NOT NULL OR c->>'name' IS DISTINCT FROM liable_name)) THEN
+        RAISE EXCEPTION 'Restore the town billing contact for this account' USING ERRCODE='WA409';
+    END IF;
+    lines:=jsonb_build_array(jsonb_build_object('id','base-'||target,'name',a.basis,'qty',a.quantity,'rate',a.rate));
+    lines:=lines||coalesce((SELECT jsonb_agg(jsonb_build_object('id','adjustment-'||j.id,'name',j.reason,'qty',1,'rate',j.amount)
+        ORDER BY j.recorded_at,j.id) FROM webos_invoice.assessment_adjustment j WHERE j.assessment=target),'[]');
+    bill:=jsonb_build_object('id',invoice_id,'kind','invoice','status','draft','number',invoice_number,
+        'clientId','assessment-'||replace(a.liable,'user:',''),'currency','XCC','issueDate',issue_day,'dueDate',a.due,
+        'reference',purpose,'notes',a.place||' · '||a.starts||' to '||a.ends||' · WebOS account '||a.liable,
+        'items',lines,'taxes','[]'::jsonb,'taxInclusive',false,'discountType','none','discountValue',0,'payments','[]'::jsonb);
+    IF (SELECT total FROM webos_invoice.amounts(bill)) IS DISTINCT FROM webos_invoice.assessment_total(target)*100 THEN
+        RAISE EXCEPTION 'The invoice must match the assessment and its adjustments' USING ERRCODE='WA409'; END IF;
+    path:=ARRAY['backup','docs',extract(year FROM issue_day)::integer::text];
+    doc:=jsonb_set(doc,path,coalesce(doc#>path,'[]')||jsonb_build_array(bill));
+    SELECT * INTO STRICT accepted FROM webos_invoice.save_project(item_id,edition.title,edition.revision,convert_to(doc::text,'UTF8'));
+    INSERT INTO webos_invoice.assessment_bill(assessment,collector,item,invoice,client,number,draft)
+        VALUES(target,who,item_id,invoice_id,bill->>'clientId',invoice_number,
+            webos_exchange.reference(who,item_id,split_part(accepted.revision,'.',2)::bigint));
+    RETURN jsonb_build_object('number',invoice_number,'invoice',invoice_id);
+END $$;
+
+CREATE FUNCTION webos_invoice.assessment_payment(target uuid,a webos_invoice.assessment,op webos_ledger.operations) RETURNS boolean
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT coalesce(op.kind='transfer' AND op.status='posted' AND op.subject=a.liable AND EXISTS(
+        SELECT FROM webos_business.transfer_signature s JOIN webos_invoice.assessment_bill b ON b.assessment=target
+        JOIN webos_exchange.file_revision f ON f.revision=b.issued
+        JOIN webos_files.revision v ON (v.subject,v.id,v.ordinal)=(f.owner_subject,f.item,f.ordinal)
+        WHERE (s.operation,s.signer,s.purpose)=(op.seq,a.liable,'Town assessment '||target)
+           AND b.voided IS NULL AND op.created_at>=floor(extract(epoch FROM v.accepted_at))) AND EXISTS(
+        SELECT FROM webos_ledger.movements m WHERE (m.operation,m.source,m.destination,m.amount)=
+        (op.seq,'regular:'||a.liable,'regular:party:'||a.business,op.amount)) AND NOT EXISTS(
+        SELECT FROM webos_ledger.operations r WHERE (r.related,r.kind,r.status)=(op.reference,'reversal','posted')),false)
+$$;
+
+CREATE FUNCTION webos_invoice.assessment_allocation_guard() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE b webos_invoice.assessment_bill; a webos_invoice.assessment; op webos_ledger.operations; designated uuid; signed_purpose text;
+BEGIN
+    SELECT * INTO b FROM webos_invoice.assessment_bill v
+        WHERE (v.collector,v.item,v.invoice)=(NEW.owner_subject,NEW.item,NEW.invoice);
+    SELECT s.purpose INTO signed_purpose FROM webos_business.transfer_signature s WHERE s.operation=NEW.operation;
+    IF signed_purpose ~ '^Town assessment [0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$' THEN
+        SELECT v.id INTO designated FROM webos_invoice.assessment v WHERE v.id=right(signed_purpose,36)::uuid;
+    END IF;
+    IF b.assessment IS NULL AND designated IS NULL THEN RETURN NEW; END IF;
+    SELECT * INTO STRICT op FROM webos_ledger.operations v WHERE v.seq=NEW.operation;
+    SELECT * INTO a FROM webos_invoice.assessment v WHERE v.id=b.assessment;
+    IF designated IS NULL OR b.assessment IS DISTINCT FROM designated OR NEW.currency IS DISTINCT FROM 'XCC'
+        OR NEW.principal IS DISTINCT FROM op.amount OR NEW.face_minor IS DISTINCT FROM op.amount::numeric*100
+        OR NOT webos_invoice.assessment_payment(a.id,a,op) THEN
+        RAISE EXCEPTION 'Apply the liable party’s posted transfer principal only to its town assessment' USING ERRCODE='WA409'; END IF;
+    RETURN NEW;
+END $$;
+CREATE TRIGGER assessment_allocation_guard BEFORE INSERT ON webos_invoice.cc_allocation
+FOR EACH ROW EXECUTE FUNCTION webos_invoice.assessment_allocation_guard();
+
+CREATE FUNCTION webos_invoice.assessment_collect(target uuid,reference_text text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text; a webos_invoice.assessment; bill webos_invoice.assessment_bill; op webos_ledger.operations; edition record; next_revision text;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    who:=webos_files.actor_for('replace');
+    a:=webos_invoice.assessment_access(target,who,'bookkeep');
+    SELECT * INTO bill FROM webos_invoice.assessment_bill b WHERE b.assessment=target;
+    IF NOT FOUND OR bill.collector<>who THEN
+        RAISE EXCEPTION 'The town collector must use the original assessment invoice book' USING ERRCODE='WA403'; END IF;
+    SELECT * INTO op FROM webos_ledger.operations v WHERE v.reference=reference_text;
+    IF NOT webos_invoice.assessment_payment(target,a,op) THEN
+        RAISE EXCEPTION 'Choose a posted town transfer from the liable account for this assessment' USING ERRCODE='WA409'; END IF;
+    IF (webos_invoice.assessment_route(a.business,who,bill.item)).route IS NULL THEN
+        RAISE EXCEPTION 'The town’s CC Accounting route is required to collect the assessment' USING ERRCODE='WA409'; END IF;
+    IF NOT EXISTS(SELECT FROM webos_invoice.cc_allocation c WHERE (c.operation,c.owner_subject,c.item,c.invoice)=
+        (op.seq,who,bill.item,bill.invoice)) AND op.amount>webos_invoice.assessment_total(target)-
+        (SELECT coalesce(sum(c.principal),0) FROM webos_invoice.cc_allocation c
+            WHERE (c.owner_subject,c.item,c.invoice)=(who,bill.item,bill.invoice)) THEN
+        RAISE EXCEPTION 'The transfer principal exceeds the remaining assessment balance' USING ERRCODE='WA409'; END IF;
+    SELECT * INTO STRICT edition FROM webos_invoice.routing_book(who,'invoicing/1-json-1',NULL,bill.item);
+    next_revision:=webos_invoice.apply_cc(NULL,bill.item,bill.item::text||'.'||edition.ordinal,bill.invoice,op.reference,
+        op.amount,op.amount::numeric,'Town assessment '||target);
+    RETURN jsonb_build_object('revision',next_revision,'principal',op.amount::text,'fee',op.transfer_fee::text);
+END $$;
+
+CREATE FUNCTION webos_invoice.assessment_invoice_lines(doc jsonb) RETURNS jsonb
+LANGUAGE sql IMMUTABLE SET search_path=pg_catalog AS $$
+    SELECT jsonb_agg(jsonb_build_array(v->>'id',v->>'name',(v->>'qty')::numeric,(v->>'rate')::numeric) ORDER BY n)
+    FROM jsonb_array_elements(doc->'items') WITH ORDINALITY q(v,n)
+$$;
+
+CREATE FUNCTION webos_invoice.assessment_accept_invoice() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE b webos_invoice.assessment_bill; a webos_invoice.assessment; doc jsonb; invoice jsonb; original jsonb; state text; ref bigint;
+    route webos_accounting.route; receipt record; issued_event uuid; new_event uuid; accounts jsonb;
+BEGIN
+    IF NEW.codec IS DISTINCT FROM 'invoicing/1-json-1' OR NOT EXISTS(SELECT FROM webos_invoice.assessment_bill existing
+        WHERE (existing.collector,existing.item)=(NEW.subject,NEW.id)) THEN RETURN NEW; END IF;
+    doc:=webos_invoice.read_native(NEW.subject,NEW.id,NEW.ordinal);
+    FOR b IN SELECT * FROM webos_invoice.assessment_bill hit WHERE (hit.collector,hit.item)=(NEW.subject,NEW.id) LOOP
+        SELECT * INTO STRICT a FROM webos_invoice.assessment WHERE id=b.assessment;
+        SELECT d.body INTO invoice FROM webos_invoice.documents(doc) d WHERE d.body->>'id'=b.invoice;
+        SELECT d.body INTO STRICT original FROM webos_exchange.file_revision f
+            CROSS JOIN LATERAL webos_invoice.documents(webos_invoice.read_native(f.owner_subject,f.item,f.ordinal)) d
+            WHERE f.revision=b.draft AND d.body->>'id'=b.invoice;
+        state:=invoice->>'status';
+        IF invoice IS NULL OR invoice->>'deletedAt' IS NOT NULL OR state NOT IN ('draft','sent','void')
+            OR b.issued IS NOT NULL AND state='draft' OR b.voided IS NOT NULL AND state<>'void'
+            OR (invoice->>'kind',invoice->>'clientId',invoice->>'currency',invoice->>'number',invoice->>'reference',
+                invoice->>'issueDate',invoice->>'dueDate') IS DISTINCT FROM
+                ('invoice',b.client,'XCC',b.number,'Town assessment '||b.assessment,original->>'issueDate',a.due::text)
+            OR webos_invoice.assessment_invoice_lines(invoice) IS DISTINCT FROM webos_invoice.assessment_invoice_lines(original)
+            OR (SELECT total FROM webos_invoice.amounts(invoice)) IS DISTINCT FROM webos_invoice.assessment_total(a.id)*100
+            OR jsonb_typeof(invoice->'writeOff')='object' OR coalesce(jsonb_array_length(invoice->'trashedPayments'),0)>0
+            OR EXISTS(SELECT FROM jsonb_array_elements(invoice->'payments') p WHERE p->'ccSettlement' IS NULL)
+        THEN RAISE EXCEPTION 'Keep the assessed account, dated charge, adjustments and verified CC payments' USING ERRCODE='WA409'; END IF;
+        IF state='sent' AND b.issued IS NULL THEN
+            ref:=webos_exchange.reference(NEW.subject,NEW.id,NEW.ordinal);
+            UPDATE webos_invoice.assessment_bill SET issued=ref WHERE assessment=b.assessment;
+        ELSIF state='void' AND b.voided IS NULL THEN
+            ref:=webos_exchange.reference(NEW.subject,NEW.id,NEW.ordinal);
+            UPDATE webos_invoice.assessment_bill SET voided=ref WHERE assessment=b.assessment;
+        END IF;
+
+        -- Issue uses the standard invoice route. The same route credits the
+        -- receivable and debits the town's CC asset account for principal.
+        FOR receipt IN SELECT c.id,c.face_minor,c.day,o.reference FROM webos_invoice.cc_allocation c
+            JOIN webos_ledger.operations o ON o.seq=c.operation
+            WHERE (c.owner_subject,c.item,c.invoice)=(NEW.subject,NEW.id,b.invoice)
+            AND NOT EXISTS(SELECT FROM webos_invoice.assessment_journal j WHERE j.allocation=c.id) LOOP
+            route:=webos_invoice.assessment_route(a.business,NEW.subject,NEW.id);
+            SELECT s.canonical INTO issued_event FROM webos_accounting.source_decision s
+                WHERE (s.route,s.source_key)=(route.route,'issue:'||b.invoice);
+            IF issued_event IS NULL THEN
+                RAISE EXCEPTION 'Keep the assessment invoice connected to its CC Accounting route' USING ERRCODE='WA409'; END IF;
+            SELECT jsonb_object_agg(m.source_account,m.target_account) INTO accounts
+                FROM webos_accounting.account_mapping m WHERE m.route=route.route;
+            new_event:=webos_accounting.emit(route,'assessment-receipt:'||receipt.id,NEW.ordinal,'invoice-collection',
+                receipt.day,'XCC','Assessment '||b.number||' · '||receipt.reference,
+                jsonb_build_array(jsonb_build_array(accounts->>'bank',receipt.face_minor,receipt.reference),
+                    jsonb_build_array(accounts->>'receivable',-receipt.face_minor,b.number)),accounts->>'bank',NULL);
+            INSERT INTO webos_accounting.prerequisite(event,required) VALUES(new_event,issued_event);
+            INSERT INTO webos_invoice.assessment_journal VALUES(receipt.id,new_event);
+        END LOOP;
+    END LOOP;
+    RETURN NEW;
+END $$;
+CREATE TRIGGER zz_assessment_accept_invoice AFTER INSERT ON webos_files.revision
+FOR EACH ROW WHEN (NEW.codec='invoicing/1-json-1') EXECUTE FUNCTION webos_invoice.assessment_accept_invoice();
+
+CREATE FUNCTION webos_invoice.assessment_list() RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_files.require_app_project('property-management/1-json-1','read');
+BEGIN
+    RETURN jsonb_build_object('towns',coalesce((SELECT jsonb_agg(jsonb_build_object('id',t.id,'name',t.name) ORDER BY t.name)
+        FROM webos_business.workspace w JOIN webos_teams.business t ON t.id=w.business
+        WHERE webos_invoice.assessment_staff(t.id,who,'manage')),'[]'),
+        'assessments',coalesce((SELECT jsonb_agg(jsonb_build_object('id',a.id,'town',t.name,'place',a.place,'basis',a.basis,
+            'starts',a.starts,'ends',a.ends,'number',b.number,'issued',b.issued IS NOT NULL,'voided',b.voided IS NOT NULL)
+            ORDER BY a.starts DESC,a.assessed_at DESC,a.id)
+            FROM webos_invoice.assessment a JOIN webos_teams.business t ON t.id=a.business
+            LEFT JOIN webos_invoice.assessment_bill b ON b.assessment=a.id WHERE
+            webos_invoice.assessment_staff(a.business,who,'manage') OR webos_invoice.assessment_staff(a.business,who,'bookkeep')
+            OR (a.liable=who AND b.issued IS NOT NULL)),'[]'));
+END $$;
+
+CREATE FUNCTION webos_invoice.assessment_open(target uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_files.require_app_project('property-management/1-json-1','read');
+    a webos_invoice.assessment:=webos_invoice.assessment_access(target,who); b webos_invoice.assessment_bill;
+    collected bigint; payments jsonb; staff boolean; books jsonb:='[]'; town_name text;
+BEGIN
+    SELECT * INTO b FROM webos_invoice.assessment_bill v WHERE v.assessment=target;
+    SELECT name INTO STRICT town_name FROM webos_teams.business WHERE id=a.business;
+    staff:=webos_invoice.assessment_staff(a.business,who,'bookkeep');
+    IF staff AND b.assessment IS NULL THEN books:=webos_invoice.assessment_invoice_books(a.business,who); END IF;
+    SELECT coalesce(sum(c.principal),0)::bigint INTO collected FROM webos_invoice.cc_allocation c
+        WHERE (c.owner_subject,c.item,c.invoice)=(b.collector,b.item,b.invoice);
+    SELECT coalesce(jsonb_agg(jsonb_build_object('reference',o.reference,'principal',o.amount::text,'fee',o.transfer_fee::text,
+        'credited',c.id IS NOT NULL,'accountingEvent',CASE WHEN staff THEN j.event END,
+        'accountingRevision',CASE WHEN staff THEN delivery.item::text||'.'||delivery.ordinal END)
+        ORDER BY o.seq),'[]') INTO payments FROM webos_business.transfer_signature s
+    JOIN webos_ledger.operations o ON o.seq=s.operation
+    LEFT JOIN webos_invoice.cc_allocation c ON (c.operation,c.owner_subject,c.item,c.invoice)=(o.seq,b.collector,b.item,b.invoice)
+    LEFT JOIN webos_invoice.assessment_journal j ON j.allocation=c.id LEFT JOIN webos_accounting.delivery delivery ON delivery.event=j.event
+    WHERE s.purpose LIKE 'Town assessment %' AND s.purpose='Town assessment '||target
+        AND webos_invoice.assessment_payment(target,a,o);
+    RETURN jsonb_build_object('id',target,'town',town_name,'business',a.business,'place',a.place,'kind',a.kind,'basis',a.basis,
+        'liable',a.liable,'liableName',webos_business.wallet_name(a.liable),'starts',a.starts,'ends',a.ends,'due',a.due,
+        'quantity',a.quantity::text,'rate',a.rate::text,'propertyRevision',(SELECT f.item::text||'.'||f.ordinal
+            FROM webos_exchange.file_revision f WHERE f.revision=a.property_revision),
+        'adjustments',coalesce((SELECT jsonb_agg(jsonb_build_object('amount',j.amount::text,'reason',j.reason,'by',webos_business.wallet_name(j.signer))
+            ORDER BY j.recorded_at,j.id) FROM webos_invoice.assessment_adjustment j WHERE j.assessment=target),'[]'),
+        'canAdjust',b.assessment IS NULL AND webos_invoice.assessment_staff(a.business,who,'manage'),'isLiable',a.liable=who,
+        'canBill',staff AND b.assessment IS NULL,
+        'canCollect',b.collector=who AND staff AND b.issued IS NOT NULL AND b.voided IS NULL,
+        'books',books,'number',b.number,'issued',b.issued IS NOT NULL,'voided',b.voided IS NOT NULL,'payments',payments,
+        'total',webos_invoice.assessment_total(target)::text,'credited',collected::text,
+        'remaining',CASE WHEN b.voided IS NOT NULL THEN '0' ELSE (webos_invoice.assessment_total(target)-collected)::text END,
+        'transferPurpose','Town assessment '||target,'transferFee',webos_ledger.transfer_price()::text);
+END $$;
+
+REVOKE ALL ON FUNCTION webos_invoice.assessment_staff(uuid,text,text),webos_invoice.assessment_access(uuid,text,text),
+    webos_invoice.assessment_total(uuid),webos_invoice.assessment_sources(uuid,uuid,text),
+    webos_invoice.assessment_create(uuid,uuid,uuid,text,text,text,text,text,text,text,bigint,bigint,date,date,date),
+    webos_invoice.assessment_adjust(uuid,uuid,bigint,text),webos_invoice.assessment_route(uuid,text,uuid),
+    webos_invoice.assessment_invoice_books(uuid,text),webos_invoice.assessment_draft(uuid,uuid,text),
+    webos_invoice.assessment_payment(uuid,webos_invoice.assessment,webos_ledger.operations),
+    webos_invoice.assessment_allocation_guard(),webos_invoice.assessment_collect(uuid,text),
+    webos_invoice.assessment_invoice_lines(jsonb),webos_invoice.assessment_accept_invoice(),
+    webos_invoice.assessment_list(),webos_invoice.assessment_open(uuid) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION webos_invoice.assessment_list(),webos_invoice.assessment_open(uuid),
+    webos_invoice.assessment_sources(uuid,uuid,text),webos_invoice.assessment_adjust(uuid,uuid,bigint,text),
+    webos_invoice.assessment_create(uuid,uuid,uuid,text,text,text,text,text,text,text,bigint,bigint,date,date,date),
+    webos_invoice.assessment_draft(uuid,uuid,text),webos_invoice.assessment_collect(uuid,text) TO :"files_role";
+
+COMMIT;
