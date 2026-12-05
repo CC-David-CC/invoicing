@@ -3,10 +3,12 @@ import base64
 import json
 import re
 from datetime import date
+from decimal import Decimal
 from uuid import UUID
 
 from aiohttp import web
 import psycopg
+from psycopg.types.json import Jsonb
 
 from webos_storage.policy import Denied, exact, integer, parts
 from webos_storage.team_projects import TEAM_CATALOG_FIELDS, TEAM_FIELDS, dispatch_project
@@ -31,6 +33,21 @@ ASSESSMENT_FIELDS = {
 ASSESSMENT_READS = ('assessment-list', 'assessment-open', 'assessment-sources')
 ASSESSMENT_ERRORS = {'WA403': web.HTTPForbidden, 'WA409': web.HTTPConflict, 'WA422': web.HTTPUnprocessableEntity}
 ASSESSMENT_TEXT = {'book':64, 'property':64, 'unit':64, 'kind':4, 'basis':400, 'reason':400, 'reference':128}
+ROYALTY_FIELDS = {
+    'royalty-list': (),
+    'royalty-details': ('grant',),
+    'royalty-grant-options': ('business', 'project', 'revision'),
+    'royalty-offer': ('grant', 'business', 'project', 'revision', 'terms'),
+    'royalty-accept': ('grant', 'business', 'digest'),
+    'royalty-original': ('grant', 'report'),
+    'royalty-sources': ('grant', 'project', 'revision'),
+    'royalty-submit': ('grant', 'report', 'project', 'revision', 'period', 'quantity', 'file'),
+    'royalty-review': ('grant', 'report', 'decision', 'quantity', 'note'),
+    'royalty-draft': ('grant', 'report', 'project', 'revision'),
+    'royalty-collect': ('grant', 'report', 'reference'),
+}
+ROYALTY_READS = {'royalty-list', 'royalty-details', 'royalty-grant-options', 'royalty-original', 'royalty-sources'}
+ROYALTY_TEXT = {'contract':128, 'document':128, 'site':120, 'unit':24, 'file':300, 'note':600}
 
 
 def identifier(value):
@@ -95,6 +112,73 @@ def assessment_request(store, principal, request):
     with transaction(principal) as db:
         result, = db.execute(f'SELECT webos_invoice.{function}({parameters})', args).fetchone()
     if operation in ('assessment-draft','assessment-collect'):
+        notify(store, principal)
+    return result
+
+
+def royalty_value(request, field):
+    value = request[field]
+    if field == 'report' and value is None and request['operation'] == 'royalty-original':
+        return None
+    if field in ('grant', 'report', 'business', 'project'):
+        return UUID(identifier(value))
+    if field == 'revision':
+        project_revision(identifier(request['project']), value)
+        return value
+    if field in ('operator', 'reviewer'):
+        if not isinstance(value, str) or not value.startswith('user:'):
+            raise Denied('Choose the named WebOS account')
+        return 'user:' + identifier(value[5:])
+    if field in ('pdf', 'digest'):
+        if not isinstance(value, str) or not re.fullmatch(r'[0-9a-f]{64}', value):
+            raise Denied('Choose the original concession terms')
+        return value
+    if field == 'terms':
+        fields = ('operator', 'reviewer', 'site', 'unit', 'contract', 'document', 'pdf')
+        exact(value, fields)
+        return Jsonb({key: royalty_value(value, key) for key in fields})
+    if field == 'period':
+        if isinstance(value, str) and re.fullmatch(r'[0-9]{4}-[0-9]{2}', value):
+            try:
+                return date.fromisoformat(value + '-01')
+            except ValueError:
+                pass
+        raise Denied('Choose the measured month')
+    if field == 'decision':
+        if value not in ('accepted', 'returned'):
+            raise Denied('Choose a review decision')
+        return value
+    if field == 'quantity':
+        if request.get('decision') == 'returned':
+            if value is None:
+                return None
+            raise Denied('Record the reason for the returned report')
+        if isinstance(value, str) and re.fullmatch(r'[0-9]{1,11}(?:\.[0-9]{1,3})?', value):
+            units = int(Decimal(value) * 1000)
+            if units > 0:
+                return units
+        raise Denied('Enter a positive measured quantity with up to three decimal places')
+    if field == 'reference':
+        if not isinstance(value, str) or not re.fullmatch(r'transfer:[a-f0-9]{64}', value):
+            raise Denied('Paste the signed royalty transfer reference from Ledger')
+        return value
+    if (not isinstance(value, str) or value != value.strip() or not 1 <= len(value) <= ROYALTY_TEXT[field]
+            or re.search(r'[\x00-\x1f\x7f]', value)):
+        raise Denied('Check the concession royalty form')
+    return value
+
+
+def royalty_request(store, principal, request):
+    operation = request['operation']
+    fields = ROYALTY_FIELDS[operation]
+    exact(request, ('resource', 'operation', *fields))
+    args = tuple(royalty_value(request, field) for field in fields)
+    function = operation.replace('-', '_')
+    parameters = ','.join('%s' for _ in fields)
+    transaction = store.tree if operation in ROYALTY_READS else store.mutation
+    with transaction(principal) as db:
+        result, = db.execute(f'SELECT webos_invoice.{function}({parameters})', args).fetchone()
+    if operation in ('royalty-draft', 'royalty-collect'):
         notify(store, principal)
     return result
 
@@ -178,8 +262,13 @@ def dispatch(store, principal, request):
     operation = request.get('operation')
     if not isinstance(operation, str):
         raise Denied('Expected an Invoicing command')
-    if operation in ASSESSMENT_FIELDS or operation in ('cc-status', 'cc-apply'):
-        handler = assessment_request if operation in ASSESSMENT_FIELDS else cc_settlement
+    if operation in ASSESSMENT_FIELDS or operation in ROYALTY_FIELDS or operation in ('cc-status', 'cc-apply'):
+        if operation in ASSESSMENT_FIELDS:
+            handler = assessment_request
+        elif operation in ROYALTY_FIELDS:
+            handler = royalty_request
+        else:
+            handler = cc_settlement
         try:
             return handler(store, principal, request)
         except psycopg.Error as error:

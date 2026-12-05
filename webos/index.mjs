@@ -495,6 +495,8 @@ export function mount(host) {
     installCcSettlement(view,context,controller.signal);
     const {installMarketTrades}=await import('./market-trades.mjs');
     installMarketTrades(view,context,controller.signal,manifest.id);
+    const {installConcessionRoyalties}=await import('./concession-royalties.mjs');
+    installConcessionRoyalties(view,context,controller.signal,manifest.id);
     const {installWarrantyCallbacks}=await import('./warranty-callbacks.mjs');
     installWarrantyCallbacks(view,context,controller.signal,'billing');
   }).catch(error=>{

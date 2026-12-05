@@ -1,0 +1,542 @@
+BEGIN;
+
+CREATE TABLE webos_invoice.royalty_grant (
+    id uuid PRIMARY KEY,
+    town uuid NOT NULL REFERENCES webos_teams.business,
+    grantor text NOT NULL REFERENCES webos_identity.subject,
+    operator text NOT NULL REFERENCES webos_identity.subject,
+    reviewer text NOT NULL REFERENCES webos_identity.subject,
+    agreement bigint NOT NULL REFERENCES webos_exchange.file_revision,
+    agreement_item uuid NOT NULL,
+    contract text NOT NULL,
+    document text NOT NULL,
+    pdf text NOT NULL REFERENCES webos_files.content,
+    filename text NOT NULL,
+    title text NOT NULL,
+    site text NOT NULL,
+    unit text NOT NULL,
+    starts date NOT NULL,
+    ends date NOT NULL CHECK(ends>=starts),
+    rate bigint NOT NULL CHECK(rate>0),
+    digest text NOT NULL,
+    request jsonb NOT NULL,
+    granted_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    UNIQUE(town,agreement_item,contract),
+    FOREIGN KEY(grantor,agreement_item) REFERENCES webos_files.item,
+    CHECK(grantor<>operator AND grantor<>reviewer AND operator<>reviewer)
+);
+CREATE INDEX royalty_grant_grantor ON webos_invoice.royalty_grant(grantor,granted_at DESC);
+CREATE INDEX royalty_grant_operator ON webos_invoice.royalty_grant(operator,granted_at DESC);
+CREATE INDEX royalty_grant_reviewer ON webos_invoice.royalty_grant(reviewer,granted_at DESC);
+CREATE TABLE webos_invoice.royalty_operator (
+    grant_id uuid PRIMARY KEY REFERENCES webos_invoice.royalty_grant,
+    business uuid NOT NULL REFERENCES webos_teams.business,
+    company text NOT NULL,
+    signed_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+CREATE TABLE webos_invoice.royalty_report (
+    id uuid PRIMARY KEY,
+    grant_id uuid NOT NULL REFERENCES webos_invoice.royalty_operator,
+    period date NOT NULL CHECK(extract(day FROM period)=1),
+    project uuid NOT NULL,
+    original bigint NOT NULL REFERENCES webos_exchange.file_revision,
+    file_key text NOT NULL,
+    proof text NOT NULL REFERENCES webos_files.content,
+    filename text NOT NULL,
+    units bigint NOT NULL CHECK(units>0),
+    royalty bigint NOT NULL CHECK(royalty>0),
+    submitted_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    decision text CHECK(decision IN ('accepted','returned')),
+    review_note text,
+    reviewed_at timestamptz,
+    CHECK((decision IS NULL)=(reviewed_at IS NULL) AND (decision IS NULL)=(review_note IS NULL))
+);
+CREATE UNIQUE INDEX royalty_active_period ON webos_invoice.royalty_report(grant_id,period) WHERE decision IS DISTINCT FROM 'returned';
+CREATE INDEX royalty_report_proof ON webos_invoice.royalty_report(proof);
+CREATE INDEX royalty_report_grant ON webos_invoice.royalty_report(grant_id,period,submitted_at);
+CREATE TABLE webos_invoice.royalty_bill (
+    report uuid PRIMARY KEY REFERENCES webos_invoice.royalty_report,
+    owner_id text NOT NULL REFERENCES webos_identity.subject,
+    item uuid NOT NULL,
+    invoice text NOT NULL,
+    client text NOT NULL,
+    number text NOT NULL,
+    draft bigint UNIQUE NOT NULL REFERENCES webos_exchange.file_revision,
+    issued bigint UNIQUE REFERENCES webos_exchange.file_revision,
+    voided bigint UNIQUE REFERENCES webos_exchange.file_revision,
+    UNIQUE(owner_id,item,invoice)
+);
+CREATE TABLE webos_invoice.royalty_journal (
+    allocation uuid PRIMARY KEY REFERENCES webos_invoice.cc_allocation,
+    event uuid UNIQUE NOT NULL REFERENCES webos_accounting.event
+);
+ALTER TABLE webos_invoice.royalty_grant ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_invoice.royalty_operator ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_invoice.royalty_report ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_invoice.royalty_bill ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_invoice.royalty_journal ENABLE ROW LEVEL SECURITY;
+
+CREATE FUNCTION webos_invoice.royalty_actor(op text) RETURNS text LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_files.actor_for(op);
+BEGIN
+    IF NOT EXISTS(SELECT FROM unnest(ARRAY['contracts','records','invoicing','accounting']) app
+        WHERE webos_files.app_available_to(app,who)) THEN
+        RAISE EXCEPTION 'Sign in for concession royalties' USING ERRCODE='WA403'; END IF;
+    RETURN who;
+END $$;
+
+CREATE FUNCTION webos_invoice.royalty_customer(team uuid,who text) RETURNS boolean
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT EXISTS(SELECT FROM webos_business.affiliation a JOIN webos_identity.account u ON u.subject=a.person AND NOT u.disabled
+        WHERE (a.business,a.person,a.relationship)=(team,who,'customer') AND a.until_at IS NULL)
+       AND webos_files.app_available_to('contracts',who) AND webos_files.app_available_to('records',who)
+$$;
+
+CREATE FUNCTION webos_invoice.royalty_reviewer(team uuid,who text) RETURNS boolean
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT webos_business.allowed(team,team,who,'review') AND webos_files.app_available_to('records',who)
+$$;
+
+CREATE FUNCTION webos_invoice.royalty_role(g webos_invoice.royalty_grant,who text) RETURNS text
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT CASE
+      WHEN who=g.grantor AND webos_accounting.tender_buyer(g.town,who) THEN 'town'
+      WHEN who=g.operator AND webos_invoice.royalty_customer(g.town,who) AND NOT EXISTS(
+           SELECT FROM webos_invoice.royalty_operator o WHERE o.grant_id=g.id AND NOT webos_business.owns(o.business,who)) THEN 'operator'
+      WHEN who=g.reviewer AND webos_invoice.royalty_reviewer(g.town,who) THEN 'reviewer'
+    END
+$$;
+
+CREATE FUNCTION webos_invoice.royalty_access(wanted uuid,who text,required text DEFAULT NULL) RETURNS webos_invoice.royalty_grant
+LANGUAGE plpgsql STABLE SET search_path=pg_catalog AS $$
+DECLARE g webos_invoice.royalty_grant; duty text;
+BEGIN
+    SELECT * INTO g FROM webos_invoice.royalty_grant WHERE id=wanted;
+    duty:=webos_invoice.royalty_role(g,who);
+    IF duty IS NULL OR (required IS NOT NULL AND duty<>required) THEN
+        RAISE EXCEPTION 'This concession is unavailable to your account' USING ERRCODE='WA403'; END IF;
+    RETURN g;
+END $$;
+
+CREATE FUNCTION webos_invoice.royalty_reference(target uuid) RETURNS text
+LANGUAGE sql IMMUTABLE SET search_path=pg_catalog AS $$ SELECT 'Concession royalty '||target::text $$;
+
+CREATE FUNCTION webos_invoice.royalty_paid(b webos_invoice.royalty_bill) RETURNS bigint
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT coalesce(sum(a.principal),0)::bigint FROM webos_invoice.cc_allocation a
+    WHERE (a.owner_subject,a.item,a.invoice)=(b.owner_id,b.item,b.invoice)
+$$;
+
+CREATE FUNCTION webos_invoice.royalty_list() RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_invoice.royalty_actor('read');
+BEGIN
+    RETURN jsonb_build_object('businesses',(SELECT coalesce(jsonb_agg(jsonb_build_object('id',b.id,'name',b.name)
+        ORDER BY b.name,b.id),'[]') FROM webos_teams.business b WHERE webos_accounting.tender_buyer(b.id,who)),
+        'grants',(SELECT coalesce(jsonb_agg(to_jsonb(c) ORDER BY c.granted_at DESC,c.id),'[]') FROM (
+          SELECT g.id,g.title,g.site,g.granted_at FROM webos_invoice.royalty_grant g
+          WHERE webos_invoice.royalty_role(g,who) IS NOT NULL) c));
+END $$;
+
+CREATE FUNCTION webos_invoice.royalty_details(wanted uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_invoice.royalty_actor('read'); g webos_invoice.royalty_grant; o webos_invoice.royalty_operator;
+    duty text; reports jsonb; unpaid bigint;
+BEGIN
+    g:=webos_invoice.royalty_access(wanted,who);
+    duty:=webos_invoice.royalty_role(g,who);
+    SELECT * INTO o FROM webos_invoice.royalty_operator WHERE grant_id=wanted;
+    SELECT coalesce(jsonb_agg(jsonb_build_object('id',r.id,'period',to_char(r.period,'YYYY-MM'),
+        'start',greatest(r.period,g.starts),'end',least((r.period+interval '1 month'-interval '1 day')::date,g.ends),
+        'units',r.units/1000.0,'amount',r.royalty,'filename',r.filename,'proof',r.proof,
+        'original',i.token,'decision',r.decision,'reviewNote',r.review_note,'reviewedAt',r.reviewed_at,
+        'bill',CASE WHEN b.report IS NOT NULL THEN jsonb_build_object('number',b.number,'draft',draft.token,
+            'issued',issued.token,'void',b.voided IS NOT NULL,'paid',paid.amount,'balance',CASE WHEN b.voided IS NULL THEN r.royalty-paid.amount END,
+            'book',CASE WHEN duty='town' THEN b.item END,
+            'current',CASE WHEN duty='town' THEN current_book.id::text||'.'||current_book.ordinal END,
+            'purpose',webos_invoice.royalty_reference(r.id),'fee',CASE WHEN duty='operator' AND b.issued IS NOT NULL AND b.voided IS NULL
+                AND paid.amount<r.royalty THEN webos_ledger.transfer_price() END,
+            'receipts',(SELECT coalesce(jsonb_agg(jsonb_build_object('reference',w.reference,'principal',a.principal,
+                'fee',CASE WHEN duty='operator' THEN w.transfer_fee END,
+                'journal',CASE WHEN duty='town' THEN j.event END) ORDER BY a.recorded_at,a.id),'[]')
+                FROM webos_invoice.cc_allocation a JOIN webos_ledger.operations w ON w.seq=a.operation
+                LEFT JOIN webos_invoice.royalty_journal j ON j.allocation=a.id
+                WHERE (a.owner_subject,a.item,a.invoice)=(b.owner_id,b.item,b.invoice))) END)
+        ORDER BY r.period,r.submitted_at,r.id),'[]'),
+        coalesce(sum(r.royalty-paid.amount) FILTER(WHERE b.issued IS NOT NULL AND b.voided IS NULL),0)
+    INTO reports,unpaid
+    FROM webos_invoice.royalty_report r JOIN webos_exchange.revision_info i ON i.revision=r.original
+    LEFT JOIN webos_invoice.royalty_bill b ON b.report=r.id
+    LEFT JOIN webos_exchange.revision_info draft ON draft.revision=b.draft
+    LEFT JOIN webos_exchange.revision_info issued ON issued.revision=b.issued
+    LEFT JOIN webos_files.current_app_project current_book ON (current_book.subject,current_book.id)=(b.owner_id,b.item)
+    CROSS JOIN LATERAL (SELECT webos_invoice.royalty_paid(b) AS amount) paid
+    WHERE r.grant_id=wanted;
+    RETURN jsonb_build_object('id',g.id,'role',duty,'title',g.title,'site',g.site,'unit',g.unit,'rate',g.rate,
+        'townBusiness',g.town,'town',webos_business.wallet_name('party:'||g.town),'operatorBusiness',o.business,
+        'operator',coalesce(o.company,webos_business.wallet_name(g.operator)),'reviewer',webos_business.wallet_name(g.reviewer),
+        'agreement',(SELECT token FROM webos_exchange.revision_info WHERE revision=g.agreement),'digest',g.digest,'pdf',g.pdf,
+        'starts',g.starts,'ends',g.ends,'signedAt',o.signed_at,'unpaid',unpaid::text,'reports',reports);
+END $$;
+
+CREATE FUNCTION webos_invoice.royalty_contracts(f webos_files.current_app_project)
+RETURNS TABLE(contract text,document text,digest text,title text,name text,rate bigint,starts date,ends date)
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT c.id,d.id,d.digest,c.title,split_part(d.path,'/',4),webos_invoice.minor_units(to_jsonb(c.amount),'XCC')/100,
+           nullif(c.starts,'')::date,nullif(c.ends,'')::date
+    FROM webos_contracts.book b JOIN webos_contracts.contract c USING(book)
+    JOIN webos_contracts.attachment d ON (d.book,d.contract)=(c.book,c.id)
+    JOIN webos_files.content bytes ON bytes.digest=d.digest
+    WHERE (b.owner_subject,b.item,b.ordinal)=(f.subject,f.id,f.ordinal)
+      AND (c.status,c.currency)=('active','XCC') AND c.attrs->>'deletedAt' IS NULL AND d.attrs->>'deletedAt' IS NULL
+      AND c.amount>0 AND mod(c.amount,1)=0 AND nullif(c.starts,'') IS NOT NULL AND nullif(c.ends,'') IS NOT NULL
+      AND d.path ~* '\.pdf$' AND split_part(d.path,'/',4) ~ '^[^/\\[:cntrl:]]+$'
+      AND octet_length(bytes.bytes) BETWEEN 6 AND 4194304 AND substring(bytes.bytes FOR 5)=convert_to('%PDF-','UTF8')
+$$;
+
+CREATE FUNCTION webos_invoice.royalty_grant_options(team uuid,project_id uuid,expected text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_invoice.royalty_actor('read'); f webos_files.current_app_project;
+BEGIN
+    IF NOT webos_accounting.tender_buyer(team,who) THEN RAISE EXCEPTION 'Choose the granting authority you manage' USING ERRCODE='WA403'; END IF;
+    f:=webos_accounting.tender_source(who,team,project_id,expected,'contracts/1-json-1');
+    RETURN jsonb_build_object('contracts',(SELECT coalesce(jsonb_agg(to_jsonb(c) ORDER BY c.title,c.name),'[]')
+            FROM webos_invoice.royalty_contracts(f) c),
+       'operators',(SELECT coalesce(jsonb_agg(jsonb_build_object('id',a.subject,'name',a.username) ORDER BY a.username),'[]')
+            FROM webos_identity.account a WHERE a.subject<>who AND webos_invoice.royalty_customer(team,a.subject)),
+       'reviewers',(SELECT coalesce(jsonb_agg(jsonb_build_object('id',a.subject,'name',a.username) ORDER BY a.username),'[]')
+            FROM webos_identity.account a WHERE a.subject<>who AND NOT a.disabled AND webos_invoice.royalty_reviewer(team,a.subject)));
+END $$;
+
+CREATE FUNCTION webos_invoice.royalty_offer(wanted uuid,team uuid,project_id uuid,expected text,terms jsonb) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_invoice.royalty_actor('replace'); liable text:=terms->>'operator'; auditor text:=terms->>'reviewer';
+    f webos_files.current_app_project; row record; prior webos_invoice.royalty_grant; origin bigint;
+    args jsonb:=jsonb_build_array(team,project_id,expected,terms);
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    IF NOT webos_accounting.tender_buyer(team,who) THEN RAISE EXCEPTION 'The granting authority must sign' USING ERRCODE='WA403'; END IF;
+    SELECT * INTO prior FROM webos_invoice.royalty_grant WHERE id=wanted;
+    IF FOUND THEN
+        IF prior.grantor<>who OR prior.request IS DISTINCT FROM args THEN
+            RAISE EXCEPTION 'This concession reference has different original terms' USING ERRCODE='WA409'; END IF;
+        RETURN webos_invoice.royalty_details(wanted);
+    END IF;
+    IF liable IN (who,auditor) OR auditor=who OR NOT webos_invoice.royalty_customer(team,liable)
+       OR NOT webos_invoice.royalty_reviewer(team,auditor) THEN
+        RAISE EXCEPTION 'Choose an addressed operator and a separately appointed reviewer' USING ERRCODE='WA403'; END IF;
+    f:=webos_accounting.tender_source(who,team,project_id,expected,'contracts/1-json-1');
+    SELECT * INTO row FROM webos_invoice.royalty_contracts(f) c WHERE (c.contract,c.document,c.digest)=
+        (terms->>'contract',terms->>'document',terms->>'pdf');
+    IF NOT FOUND OR row.starts>row.ends THEN RAISE EXCEPTION 'Use the original dated CC concession and its attached PDF' USING ERRCODE='WA409'; END IF;
+    IF EXISTS(SELECT FROM webos_invoice.royalty_grant g WHERE (g.town,g.agreement_item,g.contract)=(team,f.id,row.contract)) THEN
+        RAISE EXCEPTION 'This original concession already has a royalty register' USING ERRCODE='WA409'; END IF;
+    PERFORM webos_teams.bind_app_project(team,f.id,expected,'contracts/1-json-1');
+    origin:=webos_exchange.reference(f.subject,f.id,f.ordinal);
+    INSERT INTO webos_invoice.royalty_grant(id,town,grantor,operator,reviewer,agreement,agreement_item,contract,document,pdf,
+        filename,title,site,unit,starts,ends,rate,digest,request)
+      VALUES(wanted,team,who,liable,auditor,origin,f.id,row.contract,row.document,row.digest,row.name,row.title,terms->>'site',
+        terms->>'unit',row.starts,row.ends,row.rate,encode(sha256(convert_to(jsonb_build_array(wanted,origin,args)::text,'UTF8')),'hex'),args);
+    RETURN webos_invoice.royalty_details(wanted);
+END $$;
+
+CREATE FUNCTION webos_invoice.royalty_accept(wanted uuid,team uuid,proof text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_invoice.royalty_actor('replace'); g webos_invoice.royalty_grant; prior uuid;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    g:=webos_invoice.royalty_access(wanted,who,'operator');
+    IF team=g.town OR NOT webos_business.owns(team,who) THEN
+        RAISE EXCEPTION 'Use your independent operating organization' USING ERRCODE='WA403'; END IF;
+    IF proof IS DISTINCT FROM g.digest THEN RAISE EXCEPTION 'Review the exact concession conditions and rate' USING ERRCODE='WA409'; END IF;
+    SELECT business INTO prior FROM webos_invoice.royalty_operator WHERE grant_id=wanted;
+    IF prior IS NULL THEN
+        INSERT INTO webos_invoice.royalty_operator(grant_id,business,company)
+            VALUES(wanted,team,webos_business.wallet_name('party:'||team));
+    ELSIF prior<>team THEN RAISE EXCEPTION 'The concession already has an original operating organization' USING ERRCODE='WA409'; END IF;
+    RETURN webos_invoice.royalty_details(wanted);
+END $$;
+
+CREATE FUNCTION webos_invoice.royalty_original(wanted uuid,chosen uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE g webos_invoice.royalty_grant; file_name text; digest_value text;
+BEGIN
+    g:=webos_invoice.royalty_access(wanted,webos_invoice.royalty_actor('read'));
+    IF chosen IS NULL THEN file_name:=g.filename; digest_value:=g.pdf;
+    ELSE SELECT r.filename,r.proof INTO file_name,digest_value FROM webos_invoice.royalty_report r
+         WHERE (r.grant_id,r.id)=(wanted,chosen); END IF;
+    IF digest_value IS NULL THEN RAISE EXCEPTION 'The requested original is unavailable' USING ERRCODE='WA403'; END IF;
+    RETURN (SELECT jsonb_build_object('name',file_name,'sha256',c.digest,'data',encode(c.bytes,'base64'))
+        FROM webos_files.content c WHERE c.digest=digest_value);
+END $$;
+
+CREATE FUNCTION webos_invoice.royalty_sources(wanted uuid,project_id uuid,expected text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_invoice.royalty_actor('read'); g webos_invoice.royalty_grant; team uuid;
+BEGIN
+    g:=webos_invoice.royalty_access(wanted,who,'operator');
+    SELECT business INTO team FROM webos_invoice.royalty_operator WHERE grant_id=wanted;
+    IF team IS NULL THEN RAISE EXCEPTION 'Sign the concession before reporting activity' USING ERRCODE='WA409'; END IF;
+    RETURN (SELECT coalesce(jsonb_agg(to_jsonb(x) ORDER BY x.name,x.key),'[]') FROM webos_accounting.tender_originals(
+            webos_accounting.tender_source(who,team,project_id,expected,'records/1-json-1')) x);
+END $$;
+
+CREATE FUNCTION webos_invoice.royalty_submit(wanted uuid,entry uuid,project_id uuid,expected text,period_value date,
+    units_value bigint,original_key text) RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_invoice.royalty_actor('replace'); g webos_invoice.royalty_grant; team uuid;
+    f webos_files.current_app_project; prior webos_invoice.royalty_report; source record; total numeric;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    g:=webos_invoice.royalty_access(wanted,who,'operator');
+    SELECT business INTO team FROM webos_invoice.royalty_operator WHERE grant_id=wanted;
+    IF team IS NULL THEN RAISE EXCEPTION 'Sign the concession before reporting activity' USING ERRCODE='WA409'; END IF;
+    IF extract(day FROM period_value)<>1 OR period_value NOT BETWEEN date_trunc('month',g.starts)::date AND date_trunc('month',g.ends)::date
+        OR period_value>(clock_timestamp() AT TIME ZONE 'UTC')::date THEN
+        RAISE EXCEPTION 'Choose a measured month within the signed concession dates' USING ERRCODE='WA409'; END IF;
+    total:=units_value*g.rate::numeric/1000;
+    IF total<>trunc(total) OR total NOT BETWEEN 1 AND 90071992547409 THEN
+        RAISE EXCEPTION 'Use measured activity that gives an exact whole CC royalty at the agreed rate' USING ERRCODE='WA409'; END IF;
+    SELECT * INTO prior FROM webos_invoice.royalty_report WHERE id=entry;
+    IF FOUND THEN
+        IF (prior.grant_id,prior.project,prior.period,prior.units,prior.file_key,
+            (SELECT token FROM webos_exchange.revision_info WHERE revision=prior.original)) IS DISTINCT FROM
+            (wanted,project_id,period_value,units_value,original_key,expected) THEN
+            RAISE EXCEPTION 'This report already belongs to its original measured activity' USING ERRCODE='WA409'; END IF;
+        RETURN webos_invoice.royalty_details(wanted);
+    END IF;
+    IF EXISTS(SELECT FROM webos_invoice.royalty_report r
+        WHERE (r.grant_id,r.period)=(wanted,period_value) AND r.decision IS DISTINCT FROM 'returned') THEN
+        RAISE EXCEPTION 'Review the current report before replacing this month’s activity' USING ERRCODE='WA409'; END IF;
+    f:=webos_accounting.tender_source(who,team,project_id,expected,'records/1-json-1');
+    SELECT * INTO source FROM webos_accounting.tender_originals(f) c WHERE c.key=original_key;
+    IF NOT FOUND OR EXISTS(SELECT FROM webos_invoice.royalty_report r WHERE r.proof=source.digest
+        AND (r.grant_id,r.period) IS DISTINCT FROM (wanted,period_value)) THEN
+        RAISE EXCEPTION 'Choose the original Records evidence for this concession and month' USING ERRCODE='WA409'; END IF;
+    INSERT INTO webos_invoice.royalty_report(id,grant_id,period,project,original,file_key,proof,filename,units,royalty)
+       VALUES(entry,wanted,period_value,f.id,webos_exchange.reference(f.subject,f.id,f.ordinal),original_key,
+              source.digest,source.name,units_value,total::bigint);
+    RETURN webos_invoice.royalty_details(wanted);
+END $$;
+
+CREATE FUNCTION webos_invoice.royalty_review(wanted uuid,entry uuid,decision_value text,checked bigint,note_value text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_invoice.royalty_actor('replace'); g webos_invoice.royalty_grant; r webos_invoice.royalty_report;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    g:=webos_invoice.royalty_access(wanted,who,'reviewer');
+    SELECT * INTO r FROM webos_invoice.royalty_report WHERE (id,grant_id)=(entry,wanted);
+    IF NOT FOUND THEN RAISE EXCEPTION 'Choose this concession’s original report' USING ERRCODE='WA403'; END IF;
+    IF decision_value='accepted' AND checked IS DISTINCT FROM r.units THEN
+        RAISE EXCEPTION 'The independently measured quantity does not match the submitted activity' USING ERRCODE='WA409'; END IF;
+    IF r.decision IS NOT NULL THEN
+        IF (r.decision,r.review_note) IS DISTINCT FROM (decision_value,note_value) THEN
+            RAISE EXCEPTION 'Keep the original signed review decision' USING ERRCODE='WA409'; END IF;
+    ELSE
+        UPDATE webos_invoice.royalty_report SET decision=decision_value,review_note=note_value,
+            reviewed_at=clock_timestamp() WHERE id=entry;
+    END IF;
+    RETURN webos_invoice.royalty_details(wanted);
+END $$;
+
+CREATE FUNCTION webos_invoice.royalty_draft(wanted uuid,entry uuid,project_id uuid,expected text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_invoice.royalty_actor('replace'); g webos_invoice.royalty_grant; r webos_invoice.royalty_report;
+    op webos_invoice.royalty_operator; prior webos_invoice.royalty_bill; edition record; saved record;
+    doc jsonb; bill jsonb; clients jsonb; path text[]; today date:=(clock_timestamp() AT TIME ZONE 'UTC')::date;
+    invoice_id text:='royalty-'||entry; invoice_number text:='ROY-'||upper(replace(entry::text,'-','')); client_id text;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    g:=webos_invoice.royalty_access(wanted,who,'town');
+    SELECT * INTO r FROM webos_invoice.royalty_report WHERE (id,grant_id)=(entry,wanted);
+    IF r.decision IS DISTINCT FROM 'accepted' THEN
+        RAISE EXCEPTION 'Use the original independently approved activity report' USING ERRCODE='WA409'; END IF;
+    SELECT * INTO prior FROM webos_invoice.royalty_bill WHERE report=entry;
+    IF FOUND THEN
+        IF (prior.owner_id,prior.item) IS DISTINCT FROM (who,project_id) THEN
+            RAISE EXCEPTION 'This activity already has an invoice in its original book' USING ERRCODE='WA409'; END IF;
+        RETURN webos_invoice.royalty_details(wanted);
+    END IF;
+    IF (webos_invoice.assessment_route(g.town,who,project_id)).route IS NULL THEN
+        RAISE EXCEPTION 'Open the town’s invoice book connected to its CC Accounting book' USING ERRCODE='WA409'; END IF;
+    SELECT * INTO STRICT op FROM webos_invoice.royalty_operator WHERE grant_id=wanted;
+    SELECT * INTO STRICT edition FROM webos_invoice.open_project(project_id,expected);
+    doc:=convert_from(edition.body,'UTF8')::jsonb;
+    IF EXISTS(SELECT FROM webos_invoice.documents(doc) d WHERE d.body->>'id'=invoice_id OR d.body->>'number'=invoice_number) THEN
+        RAISE EXCEPTION 'This invoice book already uses the royalty number' USING ERRCODE='WA409'; END IF;
+    clients:=doc#>'{backup,clients}';
+    client_id:='royalty-client-'||op.business;
+    IF NOT EXISTS(SELECT FROM jsonb_array_elements(clients) c WHERE c->>'id'=client_id) THEN
+        doc:=jsonb_set(doc,'{backup,clients}',clients||jsonb_build_array(jsonb_build_object('id',client_id,'name',op.company)));
+    ELSIF EXISTS(SELECT FROM jsonb_array_elements(clients) c
+        WHERE c->>'id'=client_id AND (c->>'deletedAt' IS NOT NULL OR c->>'name' IS DISTINCT FROM op.company)) THEN
+        RAISE EXCEPTION 'Restore the billing contact for the signed operating organization' USING ERRCODE='WA409'; END IF;
+    bill:=jsonb_build_object('id',invoice_id,'kind','invoice','status','draft','number',invoice_number,'clientId',client_id,
+        'currency','XCC','issueDate',today,'dueDate',today+30,'reference',webos_invoice.royalty_reference(entry),
+        'notes',g.title||' · '||to_char(r.period,'YYYY-MM')||' · Records '||
+            (SELECT token FROM webos_exchange.revision_info WHERE revision=r.original),
+        'items',jsonb_build_array(jsonb_build_object('id','measure-'||entry,'name','Royalty · '||g.site||' · '||to_char(r.period,'YYYY-MM'),
+            'qty',trim_scale(r.units/1000.0),'unit',g.unit,'rate',g.rate)),
+        'taxes','[]'::jsonb,'taxInclusive',false,'discountType','none','discountValue',0,'payments','[]'::jsonb);
+    IF (SELECT total FROM webos_invoice.amounts(bill)) IS DISTINCT FROM r.royalty*100 THEN
+        RAISE EXCEPTION 'The invoice must match the signed rate and accepted activity' USING ERRCODE='WA409'; END IF;
+    path:=ARRAY['backup','docs',extract(year FROM today)::integer::text];
+    doc:=jsonb_set(doc,path,coalesce(doc#>path,'[]')||jsonb_build_array(bill));
+    SELECT * INTO STRICT saved FROM webos_invoice.save_project(project_id,edition.title,edition.revision,convert_to(doc::text,'UTF8'));
+    INSERT INTO webos_invoice.royalty_bill(report,owner_id,item,invoice,client,number,draft)
+        VALUES(entry,who,project_id,invoice_id,client_id,invoice_number,
+            webos_exchange.reference(who,project_id,split_part(saved.revision,'.',2)::bigint));
+    RETURN webos_invoice.royalty_details(wanted);
+END $$;
+
+CREATE FUNCTION webos_invoice.royalty_payment(entry uuid,op webos_ledger.operations) RETURNS boolean
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT coalesce(op.kind='transfer' AND op.status='posted' AND EXISTS(
+        SELECT FROM webos_invoice.royalty_report r JOIN webos_invoice.royalty_grant g ON g.id=r.grant_id
+        JOIN webos_invoice.royalty_operator o ON o.grant_id=g.id
+        JOIN webos_invoice.royalty_bill b ON b.report=r.id
+        JOIN webos_exchange.file_revision f ON f.revision=b.issued
+        JOIN webos_files.revision v ON (v.subject,v.id,v.ordinal)=(f.owner_subject,f.item,f.ordinal)
+        JOIN webos_business.transfer_signature s ON s.operation=op.seq
+        WHERE r.id=entry AND op.subject='party:'||o.business AND (s.signer,s.purpose)=(g.operator,webos_invoice.royalty_reference(entry))
+           AND b.voided IS NULL AND op.created_at>=floor(extract(epoch FROM v.accepted_at))
+           AND EXISTS(SELECT FROM webos_ledger.movements m WHERE (m.operation,m.source,m.destination,m.amount)=
+                (op.seq,'regular:party:'||o.business,'regular:party:'||g.town,op.amount))
+           AND (op.transfer_fee=0 OR EXISTS(SELECT FROM webos_ledger.movements m WHERE (m.operation,m.source,m.destination,m.amount)=
+                (op.seq,'regular:party:'||o.business,'treasury',op.transfer_fee))))
+        AND NOT EXISTS(SELECT FROM webos_ledger.operations r WHERE (r.related,r.kind,r.status)=(op.reference,'reversal','posted')),false)
+$$;
+
+CREATE FUNCTION webos_invoice.royalty_allocation_guard() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE b webos_invoice.royalty_bill; op webos_ledger.operations; designated uuid; signed_purpose text;
+BEGIN
+    SELECT * INTO b FROM webos_invoice.royalty_bill v WHERE (v.owner_id,v.item,v.invoice)=(NEW.owner_subject,NEW.item,NEW.invoice);
+    SELECT s.purpose INTO signed_purpose FROM webos_business.transfer_signature s WHERE s.operation=NEW.operation;
+    IF signed_purpose ~ '^Concession royalty [0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$' THEN
+        SELECT id INTO designated FROM webos_invoice.royalty_report WHERE id=right(signed_purpose,36)::uuid;
+    END IF;
+    IF b.report IS NULL AND designated IS NULL THEN RETURN NEW; END IF;
+    SELECT * INTO STRICT op FROM webos_ledger.operations v WHERE v.seq=NEW.operation;
+    IF designated IS NULL OR b.report IS DISTINCT FROM designated OR NEW.currency IS DISTINCT FROM 'XCC'
+        OR NEW.principal IS DISTINCT FROM op.amount OR NEW.face_minor IS DISTINCT FROM op.amount::numeric*100
+        OR NEW.terms IS DISTINCT FROM signed_purpose OR NOT webos_invoice.royalty_payment(designated,op) THEN
+        RAISE EXCEPTION 'Use the entire signed transfer principal for its original royalty invoice' USING ERRCODE='WA409'; END IF;
+    RETURN NEW;
+END $$;
+CREATE TRIGGER royalty_allocation_guard BEFORE INSERT ON webos_invoice.cc_allocation
+FOR EACH ROW EXECUTE FUNCTION webos_invoice.royalty_allocation_guard();
+
+CREATE FUNCTION webos_invoice.royalty_collect(wanted uuid,entry uuid,reference_text text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_invoice.royalty_actor('replace'); g webos_invoice.royalty_grant; r webos_invoice.royalty_report;
+    b webos_invoice.royalty_bill; op webos_ledger.operations; edition record;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    g:=webos_invoice.royalty_access(wanted,who,'town');
+    SELECT * INTO r FROM webos_invoice.royalty_report WHERE (id,grant_id)=(entry,wanted);
+    SELECT * INTO b FROM webos_invoice.royalty_bill WHERE report=r.id;
+    IF b.report IS NULL OR b.owner_id<>who OR (webos_invoice.assessment_route(g.town,who,b.item)).route IS NULL THEN
+        RAISE EXCEPTION 'Choose the original issued royalty invoice connected to the town’s CC Accounting book' USING ERRCODE='WA409'; END IF;
+    SELECT * INTO op FROM webos_ledger.operations v WHERE v.reference=reference_text;
+    IF NOT webos_invoice.royalty_payment(entry,op) THEN
+        RAISE EXCEPTION 'Choose the operating organization’s posted transfer for this royalty invoice' USING ERRCODE='WA409'; END IF;
+    IF NOT EXISTS(SELECT FROM webos_invoice.cc_allocation c WHERE (c.operation,c.owner_subject,c.item,c.invoice)=
+        (op.seq,who,b.item,b.invoice)) AND op.amount>r.royalty-webos_invoice.royalty_paid(b) THEN
+        RAISE EXCEPTION 'The transfer principal exceeds the remaining royalty balance' USING ERRCODE='WA409'; END IF;
+    SELECT * INTO STRICT edition FROM webos_invoice.routing_book(who,'invoicing/1-json-1',NULL,b.item);
+    PERFORM webos_invoice.apply_cc(NULL,b.item,b.item::text||'.'||edition.ordinal,b.invoice,op.reference,
+        op.amount,op.amount::numeric,webos_invoice.royalty_reference(entry));
+    RETURN webos_invoice.royalty_details(wanted);
+END $$;
+
+CREATE FUNCTION webos_invoice.royalty_invoice_lines(doc jsonb) RETURNS jsonb
+LANGUAGE sql IMMUTABLE SET search_path=pg_catalog AS $$
+    SELECT jsonb_agg(jsonb_build_array(v->>'id',v->>'name',(v->>'qty')::numeric,v->>'unit',(v->>'rate')::numeric) ORDER BY n)
+    FROM jsonb_array_elements(doc->'items') WITH ORDINALITY q(v,n)
+$$;
+
+CREATE FUNCTION webos_invoice.royalty_accept_invoice() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE b webos_invoice.royalty_bill; town_id uuid; charge bigint; operator_name text; doc jsonb;
+    invoice jsonb; original jsonb; invoice_state text; ref bigint; route webos_accounting.route;
+    receipt record; issued_event uuid; new_event uuid; accounts jsonb;
+BEGIN
+    IF NOT EXISTS(SELECT FROM webos_invoice.royalty_bill existing WHERE (existing.owner_id,existing.item)=(NEW.subject,NEW.id))
+        THEN RETURN NEW; END IF;
+    doc:=webos_invoice.read_native(NEW.subject,NEW.id,NEW.ordinal);
+    FOR b IN SELECT * FROM webos_invoice.royalty_bill hit WHERE (hit.owner_id,hit.item)=(NEW.subject,NEW.id) LOOP
+        SELECT g.town,r.royalty,o.company INTO STRICT town_id,charge,operator_name FROM webos_invoice.royalty_report r
+            JOIN webos_invoice.royalty_grant g ON g.id=r.grant_id
+            JOIN webos_invoice.royalty_operator o ON o.grant_id=g.id WHERE r.id=b.report;
+        SELECT d.body INTO invoice FROM webos_invoice.documents(doc) d WHERE d.body->>'id'=b.invoice;
+        SELECT d.body INTO STRICT original FROM webos_exchange.file_revision f
+            CROSS JOIN LATERAL webos_invoice.documents(webos_invoice.read_native(f.owner_subject,f.item,f.ordinal)) d
+            WHERE f.revision=b.draft AND d.body->>'id'=b.invoice;
+        invoice_state:=invoice->>'status';
+        IF invoice IS NULL OR invoice->>'deletedAt' IS NOT NULL OR invoice_state IS NULL OR invoice_state NOT IN ('draft','sent','void')
+            OR b.issued IS NOT NULL AND invoice_state='draft' OR b.voided IS NOT NULL AND invoice_state<>'void'
+            OR (invoice->>'kind',invoice->>'clientId',invoice->>'currency',invoice->>'number',invoice->>'reference',
+                invoice->>'issueDate',invoice->>'dueDate',invoice->>'notes') IS DISTINCT FROM
+                ('invoice',b.client,'XCC',b.number,webos_invoice.royalty_reference(b.report),
+                    original->>'issueDate',original->>'dueDate',original->>'notes')
+            OR NOT EXISTS(SELECT FROM jsonb_array_elements(doc#>'{backup,clients}') c
+                WHERE (c->>'id',c->>'name')=(b.client,operator_name) AND c->>'deletedAt' IS NULL)
+            OR webos_invoice.royalty_invoice_lines(invoice) IS DISTINCT FROM webos_invoice.royalty_invoice_lines(original)
+            OR (SELECT total FROM webos_invoice.amounts(invoice)) IS DISTINCT FROM charge*100
+            OR jsonb_typeof(invoice->'writeOff')='object' OR coalesce(jsonb_array_length(invoice->'trashedPayments'),0)>0
+            OR EXISTS(SELECT FROM jsonb_array_elements(invoice->'payments') p WHERE p->'ccSettlement' IS NULL)
+        THEN RAISE EXCEPTION 'Keep the original royalty terms, measured activity, and verified CC receipts' USING ERRCODE='WA409'; END IF;
+        IF invoice_state='sent' AND b.issued IS NULL THEN
+            ref:=webos_exchange.reference(NEW.subject,NEW.id,NEW.ordinal);
+            UPDATE webos_invoice.royalty_bill SET issued=ref WHERE report=b.report;
+        ELSIF invoice_state='void' AND b.voided IS NULL THEN
+            ref:=webos_exchange.reference(NEW.subject,NEW.id,NEW.ordinal);
+            UPDATE webos_invoice.royalty_bill SET voided=ref WHERE report=b.report;
+        END IF;
+
+        FOR receipt IN SELECT c.id,c.face_minor,c.day,o.reference FROM webos_invoice.cc_allocation c
+            JOIN webos_ledger.operations o ON o.seq=c.operation
+            WHERE (c.owner_subject,c.item,c.invoice)=(NEW.subject,NEW.id,b.invoice)
+            AND NOT EXISTS(SELECT FROM webos_invoice.royalty_journal j WHERE j.allocation=c.id) LOOP
+            route:=webos_invoice.assessment_route(town_id,NEW.subject,NEW.id);
+            SELECT s.canonical INTO issued_event FROM webos_accounting.source_decision s
+                WHERE (s.route,s.source_key)=(route.route,'issue:'||b.invoice);
+            IF issued_event IS NULL THEN
+                RAISE EXCEPTION 'Keep the royalty invoice connected to its CC Accounting route' USING ERRCODE='WA409'; END IF;
+            SELECT jsonb_object_agg(m.source_account,m.target_account) INTO accounts
+                FROM webos_accounting.account_mapping m WHERE m.route=route.route;
+            new_event:=webos_accounting.emit(route,'royalty-receipt:'||receipt.id,NEW.ordinal,'invoice-collection',
+                receipt.day,'XCC','Royalty '||b.number||' · '||receipt.reference,
+                jsonb_build_array(jsonb_build_array(accounts->>'bank',receipt.face_minor,receipt.reference),
+                    jsonb_build_array(accounts->>'receivable',-receipt.face_minor,b.number)),accounts->>'bank',NULL);
+            INSERT INTO webos_accounting.prerequisite(event,required) VALUES(new_event,issued_event);
+            INSERT INTO webos_invoice.royalty_journal VALUES(receipt.id,new_event);
+        END LOOP;
+    END LOOP;
+    RETURN NEW;
+END $$;
+CREATE TRIGGER zz_royalty_accept_invoice AFTER INSERT ON webos_files.revision
+FOR EACH ROW WHEN (NEW.codec='invoicing/1-json-1') EXECUTE FUNCTION webos_invoice.royalty_accept_invoice();
+
+REVOKE ALL ON webos_invoice.royalty_grant,webos_invoice.royalty_operator,webos_invoice.royalty_report,
+    webos_invoice.royalty_bill,webos_invoice.royalty_journal FROM PUBLIC;
+REVOKE ALL ON FUNCTION webos_invoice.royalty_actor(text),webos_invoice.royalty_customer(uuid,text),
+    webos_invoice.royalty_reviewer(uuid,text),webos_invoice.royalty_role(webos_invoice.royalty_grant,text),
+    webos_invoice.royalty_access(uuid,text,text),webos_invoice.royalty_reference(uuid),
+    webos_invoice.royalty_paid(webos_invoice.royalty_bill),webos_invoice.royalty_contracts(webos_files.current_app_project),
+    webos_invoice.royalty_payment(uuid,webos_ledger.operations),webos_invoice.royalty_allocation_guard(),
+    webos_invoice.royalty_invoice_lines(jsonb),webos_invoice.royalty_accept_invoice() FROM PUBLIC;
+REVOKE ALL ON FUNCTION webos_invoice.royalty_list(),webos_invoice.royalty_details(uuid),
+    webos_invoice.royalty_grant_options(uuid,uuid,text),webos_invoice.royalty_offer(uuid,uuid,uuid,text,jsonb),
+    webos_invoice.royalty_accept(uuid,uuid,text),webos_invoice.royalty_original(uuid,uuid),
+    webos_invoice.royalty_sources(uuid,uuid,text),webos_invoice.royalty_submit(uuid,uuid,uuid,text,date,bigint,text),
+    webos_invoice.royalty_review(uuid,uuid,text,bigint,text),webos_invoice.royalty_draft(uuid,uuid,uuid,text),
+    webos_invoice.royalty_collect(uuid,uuid,text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION webos_invoice.royalty_list(),webos_invoice.royalty_details(uuid),
+    webos_invoice.royalty_grant_options(uuid,uuid,text),webos_invoice.royalty_offer(uuid,uuid,uuid,text,jsonb),
+    webos_invoice.royalty_accept(uuid,uuid,text),webos_invoice.royalty_original(uuid,uuid),
+    webos_invoice.royalty_sources(uuid,uuid,text),webos_invoice.royalty_submit(uuid,uuid,uuid,text,date,bigint,text),
+    webos_invoice.royalty_review(uuid,uuid,text,bigint,text),webos_invoice.royalty_draft(uuid,uuid,uuid,text),
+    webos_invoice.royalty_collect(uuid,uuid,text) TO :"files_role";
+
+COMMIT;
