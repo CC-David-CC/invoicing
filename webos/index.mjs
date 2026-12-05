@@ -493,6 +493,8 @@ export function mount(host) {
     installBilling(view,host,context,controller.signal);
     installLedger(view,host,context,controller.signal);
     installCcSettlement(view,context,controller.signal);
+    const {installMarketTrades}=await import('./market-trades.mjs');
+    installMarketTrades(view,context,controller.signal,manifest.id);
     const {installWarrantyCallbacks}=await import('./warranty-callbacks.mjs');
     installWarrantyCallbacks(view,context,controller.signal,'billing');
   }).catch(error=>{
