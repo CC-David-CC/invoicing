@@ -32,7 +32,7 @@ describe('CodiCoin settlements', () => {
     expect(refundableTotal(invoice)).toBe(0);
     expect(paymentRows([invoice], [])).toEqual([]);
     const report = reportFor([invoice], [], { kind: 'year', year: 2026, index: 1 });
-    expect(report.totals.EUR).toMatchObject({ collected: 0, outstanding: 0 });
+    expect(report.totals.EUR).toMatchObject({ collected: 0, open: 0 });
   });
 
   it('presents tender, invoice value, reference and payer fee on the document and receipt', () => {

@@ -125,7 +125,7 @@ export function refundableTotal(doc) {
 }
 
 export function ccAmount(value, locale) {
-  return BigInt(value).toLocaleString(locale) + ' CC';
+  return BigInt(value).toLocaleString(locale || undefined) + ' CC';
 }
 
 export function validCcSettlement(value) {
