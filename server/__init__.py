@@ -280,7 +280,7 @@ def dispatch(store, principal, request):
         try:
             return project_request(store, principal, request)
         except psycopg.Error as error:
-            if error.sqlstate != 'WM409':
+            if error.sqlstate not in ('WM409', 'WA409'):
                 raise
             raise web.HTTPConflict(text=error.diag.message_primary) from error
     if operation in TEAM_FIELDS or operation in TEAM_CATALOG_FIELDS:
