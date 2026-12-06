@@ -342,8 +342,12 @@ function installLedger(view,host,context,signal) {
   }
 }
 
-async function applyCcSettlement({files, path, project, acceptedRevision, dirty}, {invoice, reference, principal, value, terms}) {
+async function applyCcSettlement({files, path, project, acceptedRevision, dirty}, {invoice, reference, principal, value, terms, refundCase}) {
   if (dirty) throw Error('Save the invoice book before applying the settlement.');
+  if (refundCase) {
+    const result=await files.request('refund-apply',{resource:manifest.id,id:refundCase,revision:acceptedRevision,reference});
+    return result.refund.revision;
+  }
   const result=await files.request('cc-apply',{resource:manifest.id,...bookSelector({path,project}),
     revision:acceptedRevision,invoice,reference,principal,value,terms});
   return result.acceptedRevision;
@@ -493,6 +497,8 @@ export function mount(host) {
     installBilling(view,host,context,controller.signal);
     installLedger(view,host,context,controller.signal);
     installCcSettlement(view,context,controller.signal);
+    const {installRefundCases}=await import('./refund-cases.mjs');
+    installRefundCases(view,context,controller.signal,'invoicing');
     const {installMarketTrades}=await import('./market-trades.mjs');
     installMarketTrades(view,context,controller.signal,manifest.id);
     const {installVendorBillReview} = await import('./vendor-bill-review.mjs');

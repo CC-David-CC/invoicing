@@ -256,7 +256,7 @@ export function receiptSpec(payment, doc, client, settings) {
   return {
     ...shell(settings, tr),
     filename: payment.number || 'receipt',
-    kind: tr(cc ? 'ccSettlement' : refund ? 'refundReceipt' : 'receipt'),
+    kind: tr(refund ? 'refundReceipt' : cc ? 'ccSettlement' : 'receipt'),
     number: payment.number || '',
     party: clientBlock(client, tr(refund ? 'refundedTo' : 'receivedFrom'), tr),
     dates: [
@@ -267,7 +267,8 @@ export function receiptSpec(payment, doc, client, settings) {
       label: tr(refund ? 'amountRefunded' : 'amountReceived'),
       value: cc ? ccAmount(cc.principal, lang) : pdfMoney(Math.abs(Number(payment.amount) || 0), t.currency),
       sub: cc
-        ? lines(tr('ledgerReference')+' '+cc.reference, tr('payerTransferFee')+' '+ccAmount(cc.payerFee, lang), payment.note)
+        ? lines(tr('ledgerReference')+' '+cc.reference, tr('payerTransferFee')+' '+ccAmount(cc.payerFee, lang),
+            cc.refundOf && tr('originalPayment')+' '+cc.refundOf, payment.note)
         : lines(payment.method ? `${tr('via')} ${payment.method}` : '', payment.note),
     },
     totals: [

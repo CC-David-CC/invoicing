@@ -334,7 +334,7 @@ export function detailView({ navigate, params }) {
             return el('button.pay-row', {
               type: 'button',
               onclick: () => openReceiptModal(p, doc),
-              'aria-label': `${cc ? 'CodiCoin settlement' : back ? 'Refund receipt' : 'Receipt'} ${p.number}, ${cc ? amount : fmtMoney(Math.abs(p.amount), doc.currency)} on ${fmtDate(p.date)}`,
+              'aria-label': `${back ? 'Refund receipt' : cc ? 'CodiCoin settlement' : 'Receipt'} ${p.number}, ${cc ? amount : fmtMoney(Math.abs(p.amount), doc.currency)} on ${fmtDate(p.date)}`,
             },
               el(`span.pay-ic${back ? '.refund' : ''}`, { html: icon(back ? 'undo' : 'receipt', 15, 1.6) }),
               el('span.pay-main', {},

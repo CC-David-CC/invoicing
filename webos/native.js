@@ -1,7 +1,7 @@
 import '../src/styles/index.css';
 import {store,ownsAttachmentPath} from '../src/lib/store.js';
 import {validateBackup} from '../src/lib/backup.js';
-import {validCcSettlement,validReceiptSnapshot} from '../src/lib/money.js';
+import {validCcPayment,validReceiptSnapshot} from '../src/lib/money.js';
 import {validLocation} from '../src/lib/locations.js';
 import {initialize,projectFiles} from '../src/lib/workspace.js';
 import {mountShell} from '../src/ui/shell.js';
@@ -21,8 +21,7 @@ function references(backup){
       if(d.issuer!=null&&!validLocation(d.issuer))throw Error('Invalid invoice location.');
       if(d.trashedPayments!=null&&!Array.isArray(d.trashedPayments))throw Error('Invalid removed payment records.');
       for(const payment of [...d.payments,...(d.trashedPayments??[])]){
-        if(payment?.ccSettlement!==undefined&&(!validCcSettlement(payment.ccSettlement)||
-          !validReceiptSnapshot(payment.receiptSnapshot)||payment.amount<=0))throw Error('Invalid CodiCoin settlement receipt.');
+        if(payment?.ccSettlement!==undefined&&!validCcPayment(payment))throw Error('Invalid CodiCoin settlement receipt.');
         if(payment?.receiptSnapshot!==undefined&&(!validReceiptSnapshot(payment.receiptSnapshot)||
           (payment.receiptSnapshot.issuer!=null&&!validLocation(payment.receiptSnapshot.issuer))))throw Error('Invalid issued receipt totals.');
       }

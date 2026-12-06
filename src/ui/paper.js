@@ -363,7 +363,7 @@ export function receiptHTML(payment, doc, client, settings) {
   <div class="paper-head">
     ${bizBlock(settings, tr)}
     <div class="paper-id">
-      <div class="paper-kind"${tint('color', brand)}>${esc(tr(cc ? 'ccSettlement' : refund ? 'refundReceipt' : 'receipt'))}</div>
+      <div class="paper-kind"${tint('color', brand)}>${esc(tr(refund ? 'refundReceipt' : cc ? 'ccSettlement' : 'receipt'))}</div>
       <div class="paper-number">${esc(payment.number || '')}</div>
     </div>
   </div>
@@ -383,7 +383,8 @@ export function receiptHTML(payment, doc, client, settings) {
     <div class="paper-label">${esc(tr(refund ? 'amountRefunded' : 'amountReceived'))}</div>
     <div class="receipt-big">${cc ? esc(ccAmount(cc.principal, lang)) : fmtMoney(Math.abs(Number(payment.amount) || 0), t.currency)}</div>
     ${cc ? `<div class="paper-sub">${esc(tr('ledgerReference'))} ${esc(cc.reference)}</div>
-      <div class="paper-sub">${esc(tr('payerTransferFee'))} ${esc(ccAmount(cc.payerFee, lang))}</div>`
+      <div class="paper-sub">${esc(tr('payerTransferFee'))} ${esc(ccAmount(cc.payerFee, lang))}</div>
+      ${cc.refundOf ? `<div class="paper-sub">${esc(tr('originalPayment'))} ${esc(cc.refundOf)}</div>` : ''}`
       : payment.method ? `<div class="paper-sub">${esc(tr('via'))} ${esc(payment.method)}</div>` : ''}
     ${payment.note ? `<div class="paper-sub">${multiline(payment.note)}</div>` : ''}
   </div>

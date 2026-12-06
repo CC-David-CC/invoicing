@@ -1,0 +1,509 @@
+BEGIN;
+
+CREATE TABLE webos_invoice.refund_case (
+    id uuid PRIMARY KEY,
+    allocation uuid NOT NULL REFERENCES webos_invoice.cc_allocation,
+    source bigint NOT NULL REFERENCES webos_exchange.file_revision,
+    customer text NOT NULL REFERENCES webos_identity.subject,
+    merchant text NOT NULL REFERENCES webos_identity.subject,
+    filed_by text NOT NULL REFERENCES webos_identity.subject,
+    title text NOT NULL,
+    reason text NOT NULL,
+    filed_at timestamptz NOT NULL DEFAULT statement_timestamp(),
+    notice uuid UNIQUE REFERENCES webos_exchange.offer,
+    CHECK(customer<>merchant)
+);
+CREATE INDEX refund_cases_by_allocation ON webos_invoice.refund_case(allocation);
+CREATE TABLE webos_invoice.refund_offer (
+    claim uuid PRIMARY KEY REFERENCES webos_invoice.refund_case,
+    actor text NOT NULL REFERENCES webos_identity.subject,
+    principal bigint NOT NULL CHECK(principal>0),
+    terms text NOT NULL,
+    offered_at timestamptz NOT NULL DEFAULT statement_timestamp()
+);
+CREATE TABLE webos_invoice.refund_decision (
+    claim uuid PRIMARY KEY REFERENCES webos_invoice.refund_offer,
+    actor text NOT NULL REFERENCES webos_identity.subject,
+    accepted boolean NOT NULL,
+    decided_at timestamptz NOT NULL DEFAULT statement_timestamp()
+);
+CREATE TABLE webos_invoice.refund_posting (
+    claim uuid PRIMARY KEY REFERENCES webos_invoice.refund_decision,
+    operation bigint NOT NULL UNIQUE REFERENCES webos_ledger.operations,
+    posted_by text NOT NULL REFERENCES webos_identity.subject,
+    applied_from bigint NOT NULL REFERENCES webos_exchange.file_revision,
+    edition bigint REFERENCES webos_exchange.file_revision,
+    face_minor bigint NOT NULL CHECK(face_minor>0),
+    invoice_total bigint NOT NULL,
+    net_paid bigint NOT NULL,
+    issuer jsonb,
+    posted_at timestamptz NOT NULL DEFAULT statement_timestamp()
+);
+CREATE TABLE webos_invoice.refund_book (
+    claim uuid REFERENCES webos_invoice.refund_posting,
+    party text NOT NULL CHECK(party IN ('merchant','customer')),
+    actor text NOT NULL REFERENCES webos_identity.subject,
+    original bigint NOT NULL REFERENCES webos_exchange.file_revision,
+    book text NOT NULL,
+    original_entry text NOT NULL,
+    edition bigint NOT NULL REFERENCES webos_exchange.file_revision,
+    correcting_entry text NOT NULL,
+    PRIMARY KEY(claim,party)
+);
+ALTER TABLE webos_invoice.refund_case ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_invoice.refund_offer ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_invoice.refund_decision ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_invoice.refund_posting ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_invoice.refund_book ENABLE ROW LEVEL SECURITY;
+
+CREATE FUNCTION webos_invoice.refund_actor(op text) RETURNS text
+LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_files.actor_for(op);
+BEGIN
+    IF NOT EXISTS(SELECT FROM unnest(ARRAY['help-desk','invoicing','accounting']) app
+                  WHERE webos_files.app_available_to(app,who)) THEN
+        RAISE EXCEPTION 'Refund cases are unavailable to this account' USING ERRCODE='42501'; END IF;
+    RETURN who;
+END $$;
+
+CREATE FUNCTION webos_invoice.refund_rep(party text, who text) RETURNS boolean
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT coalesce(CASE WHEN starts_with(party,'party:') THEN
+        webos_business.owns(substr(party,7)::uuid,who) OR webos_business.allowed(substr(party,7)::uuid,substr(party,7)::uuid,who,'manage')
+        ELSE party=who END,false)
+$$;
+
+CREATE FUNCTION webos_invoice.refund_role(c webos_invoice.refund_case,who text) RETURNS text
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT CASE WHEN webos_invoice.refund_rep(c.customer,who) THEN 'customer'
+                WHEN webos_invoice.refund_rep(c.merchant,who) THEN 'merchant' END
+$$;
+
+CREATE FUNCTION webos_invoice.refund_access(wanted uuid, who text, duty text DEFAULT NULL) RETURNS webos_invoice.refund_case
+LANGUAGE plpgsql STABLE SET search_path=pg_catalog AS $$
+DECLARE c webos_invoice.refund_case; role_name text;
+BEGIN
+    SELECT * INTO c FROM webos_invoice.refund_case WHERE id=wanted;
+    role_name:=webos_invoice.refund_role(c,who);
+    IF NOT FOUND OR role_name IS NULL OR (duty IS NOT NULL AND NOT webos_invoice.refund_rep(
+        CASE WHEN duty='merchant' THEN c.merchant ELSE c.customer END,who)) THEN
+        RAISE EXCEPTION 'This refund case is unavailable to your account' USING ERRCODE='42501'; END IF;
+    RETURN c;
+END $$;
+
+CREATE FUNCTION webos_invoice.refund_available(allocation_id uuid,wanted uuid) RETURNS bigint
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT a.principal-coalesce((SELECT sum(p.principal)
+        FROM webos_invoice.refund_case c JOIN webos_invoice.refund_offer p ON p.claim=c.id
+        JOIN webos_invoice.refund_decision d ON d.claim=p.claim
+        WHERE c.allocation=a.id AND c.id<>wanted AND d.accepted),0)::bigint
+    FROM webos_invoice.cc_allocation a WHERE a.id=allocation_id
+$$;
+
+CREATE FUNCTION webos_invoice.refund_details(wanted uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_invoice.refund_actor('read'); c webos_invoice.refund_case;
+    a webos_invoice.cc_allocation; original webos_ledger.operations; body jsonb;
+BEGIN
+    c:=webos_invoice.refund_access(wanted,who);
+    SELECT * INTO STRICT a FROM webos_invoice.cc_allocation WHERE id=c.allocation;
+    SELECT * INTO STRICT original FROM webos_ledger.operations WHERE seq=a.operation;
+    SELECT jsonb_build_object('id',c.id,'title',c.title,'reason',c.reason,'filedAt',c.filed_at,'role',webos_invoice.refund_role(c,who),
+        'canReview',webos_invoice.refund_rep(c.merchant,who),'canRespond',webos_invoice.refund_rep(c.customer,who),
+        'filedBy',(SELECT username FROM webos_identity.account WHERE subject=c.filed_by),
+        'invoice',a.number,'invoiceId',a.invoice,'currency',a.currency,'originalReceipt',webos_ledger.receipt(original),
+        'invoiceSource',source.token,'invoiceSHA256',source.digest,'notice',c.notice,'invoiceProject',a.item,
+        'customer',webos_business.wallet_name(c.customer),'merchant',webos_business.wallet_name(c.merchant),
+        'allocatedPrincipal',a.principal::text,'allocatedValue',trim_scale(a.face_minor/100.0)::text,
+        'availablePrincipal',webos_invoice.refund_available(a.id,c.id)::text,'purpose','Refund case '||c.id,
+        'originalVoided',EXISTS(SELECT FROM webos_ledger.operations x
+            WHERE (x.related,x.kind,x.status)=(original.reference,'reversal','posted')),
+        'offer',CASE WHEN f.claim IS NOT NULL THEN jsonb_build_object('principal',f.principal::text,'terms',f.terms,
+            'actor',(SELECT username FROM webos_identity.account WHERE subject=f.actor),'offeredAt',f.offered_at) END,
+        'decision',CASE WHEN d.claim IS NOT NULL THEN jsonb_build_object('accepted',d.accepted,
+            'actor',(SELECT username FROM webos_identity.account WHERE subject=d.actor),'decidedAt',d.decided_at) END,
+        'refund',CASE WHEN posted.claim IS NOT NULL THEN webos_ledger.receipt(o)||jsonb_build_object(
+            'invoiceValue',trim_scale(posted.face_minor/100.0)::text,'invoiceBalance',
+            trim_scale((posted.invoice_total-posted.net_paid)/100.0)::text,'revision',r.token) END,
+        'books',(SELECT coalesce(jsonb_agg(jsonb_build_object('party',b.party,'originalEntry',b.original_entry,
+             'entry',b.correcting_entry,'originalRevision',old.token,'revision',next.token) ORDER BY b.party),'[]')
+             FROM webos_invoice.refund_book b JOIN webos_exchange.revision_info old ON old.revision=b.original
+             JOIN webos_exchange.revision_info next ON next.revision=b.edition WHERE b.claim=c.id))
+      INTO body FROM webos_exchange.revision_info source
+      LEFT JOIN webos_invoice.refund_offer f ON f.claim=c.id
+      LEFT JOIN webos_invoice.refund_decision d ON d.claim=c.id
+      LEFT JOIN webos_invoice.refund_posting posted ON posted.claim=c.id
+      LEFT JOIN webos_ledger.operations o ON o.seq=posted.operation
+      LEFT JOIN webos_exchange.revision_info r ON r.revision=posted.edition
+      WHERE source.revision=c.source;
+    RETURN body;
+END $$;
+
+CREATE FUNCTION webos_invoice.refund_list() RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_invoice.refund_actor('read');
+BEGIN
+    RETURN coalesce((SELECT jsonb_agg(to_jsonb(row_data) ORDER BY filed_at DESC,id) FROM (
+        SELECT c.id,c.title,c.filed_at,a.number AS invoice,webos_invoice.refund_role(c,who) AS role
+        FROM webos_invoice.refund_case c JOIN webos_invoice.cc_allocation a ON a.id=c.allocation
+        WHERE webos_invoice.refund_role(c,who) IS NOT NULL ORDER BY c.filed_at DESC,c.id LIMIT 100) row_data),'[]');
+END $$;
+
+CREATE FUNCTION webos_invoice.refund_choices(reference text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_invoice.refund_actor('read'); o webos_ledger.operations;
+BEGIN
+    SELECT * INTO o FROM webos_ledger.operations WHERE (operations.reference,kind,status)=(refund_choices.reference,'transfer','posted');
+    IF NOT FOUND OR NOT webos_invoice.refund_rep(o.subject,who) THEN
+        RAISE EXCEPTION 'Original payment unavailable to this account' USING ERRCODE='42501'; END IF;
+    RETURN (SELECT coalesce(jsonb_agg(jsonb_build_object('id',a.id,'invoice',a.number,
+        'currency',a.currency,'principal',a.principal::text,
+        'remaining',webos_invoice.refund_available(a.id,'00000000-0000-0000-0000-000000000000')::text)
+        ORDER BY a.number,a.id),'[]') FROM webos_invoice.cc_allocation a WHERE a.operation=o.seq);
+END $$;
+
+CREATE FUNCTION webos_invoice.refund_file(wanted uuid,allocation_id uuid,caption text,reason_value text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_invoice.refund_actor('create'); prior webos_invoice.refund_case; a webos_invoice.cc_allocation;
+    o webos_ledger.operations; merchant text; f webos_files.current_app_project; original bigint;
+    data bytea; hashed text; delivery uuid; key_value text:='refund-cases/'||wanted;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    SELECT * INTO a FROM webos_invoice.cc_allocation WHERE id=allocation_id;
+    SELECT * INTO o FROM webos_ledger.operations WHERE seq=a.operation AND (kind,status)=('transfer','posted');
+    merchant:=webos_ledger.receipt(o)->>'recipient';
+    IF o.seq IS NULL OR NOT webos_invoice.refund_rep(o.subject,who) THEN
+        RAISE EXCEPTION 'Only the customer can file against an original payment' USING ERRCODE='42501'; END IF;
+    SELECT * INTO prior FROM webos_invoice.refund_case WHERE id=wanted;
+    IF FOUND THEN
+        IF (prior.allocation,prior.title,prior.reason,prior.filed_by) IS DISTINCT FROM (allocation_id,caption,reason_value,who) THEN
+            RAISE EXCEPTION 'This refund case reference already has other terms' USING ERRCODE='WF409'; END IF;
+        RETURN webos_invoice.refund_details(wanted);
+    END IF;
+    IF EXISTS(SELECT FROM webos_ledger.operations x WHERE (x.related,x.kind,x.status)=(o.reference,'reversal','posted'))
+       OR webos_invoice.refund_available(a.id,wanted)<=0 THEN
+        RAISE EXCEPTION 'There is no refundable principal on this payment' USING ERRCODE='WF409'; END IF;
+    SELECT * INTO f FROM webos_files.current_app_project WHERE (subject,id)=(a.owner_subject,a.item);
+    IF NOT FOUND THEN RAISE EXCEPTION 'The issued invoice is unavailable' USING ERRCODE='WF409'; END IF;
+    original:=webos_exchange.reference(f.subject,f.id,f.ordinal);
+    IF who<>a.owner_subject AND webos_files.app_available_to('records',a.owner_subject) THEN
+        IF EXISTS(SELECT FROM webos_exchange.offer existing WHERE (existing.sender,existing.request_id)=(who,wanted)) THEN
+            RAISE EXCEPTION 'Choose a new case reference' USING ERRCODE='WF409'; END IF;
+        data:=convert_to(concat_ws(E'\n',caption,'Refund case '||wanted,'Invoice '||a.number,
+             'Original invoice edition '||f.id||'.'||f.ordinal,'Original payment '||o.reference,
+             'Customer '||webos_business.wallet_name(o.subject),'Merchant '||webos_business.wallet_name(merchant),
+             'Filed '||statement_timestamp(),'',reason_value)||E'\n','UTF8');
+        hashed:=encode(sha256(data),'hex');
+        INSERT INTO webos_files.content(bytes) VALUES(data) ON CONFLICT DO NOTHING;
+        INSERT INTO webos_exchange.original(source,key,digest) VALUES(original,key_value,hashed);
+        INSERT INTO webos_exchange.offer(channel,sender,recipient,request_id,origin,label)
+            VALUES('records',who,a.owner_subject,wanted,original,'Refund case · '||caption) RETURNING id INTO delivery;
+        INSERT INTO webos_exchange.payload(offer,pos,filename,source,original_key)
+            VALUES(delivery,1,'Refund case '||wanted||'.txt',original,key_value);
+    END IF;
+    INSERT INTO webos_invoice.refund_case(id,allocation,source,customer,merchant,filed_by,title,reason,notice)
+      VALUES(wanted,a.id,original,o.subject,merchant,who,caption,reason_value,delivery);
+    RETURN webos_invoice.refund_details(wanted);
+END $$;
+
+CREATE FUNCTION webos_invoice.refund_propose(wanted uuid,units bigint,terms_value text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_invoice.refund_actor('replace'); c webos_invoice.refund_case; prior webos_invoice.refund_offer;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    c:=webos_invoice.refund_access(wanted,who,'merchant');
+    SELECT * INTO prior FROM webos_invoice.refund_offer WHERE claim=wanted;
+    IF FOUND THEN
+        IF (prior.principal,prior.terms,prior.actor) IS DISTINCT FROM (units,terms_value,who) THEN
+            RAISE EXCEPTION 'Keep the original resolution terms' USING ERRCODE='WF409'; END IF;
+        RETURN webos_invoice.refund_details(wanted);
+    END IF;
+    IF units<=0 OR units>webos_invoice.refund_available(c.allocation,c.id) THEN
+        RAISE EXCEPTION 'The proposal exceeds the remaining refundable principal' USING ERRCODE='WF409'; END IF;
+    INSERT INTO webos_invoice.refund_offer(claim,actor,principal,terms) VALUES(wanted,who,units,terms_value);
+    RETURN webos_invoice.refund_details(wanted);
+END $$;
+
+CREATE FUNCTION webos_invoice.refund_decide(wanted uuid, accept_value boolean) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_invoice.refund_actor('replace'); c webos_invoice.refund_case; f webos_invoice.refund_offer;
+    prior webos_invoice.refund_decision;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    c:=webos_invoice.refund_access(wanted,who,'customer');
+    SELECT * INTO prior FROM webos_invoice.refund_decision WHERE claim=wanted;
+    IF FOUND THEN
+        IF (prior.actor,prior.accepted) IS DISTINCT FROM (who,accept_value) THEN
+            RAISE EXCEPTION 'Keep the original resolution decision' USING ERRCODE='WF409'; END IF;
+        RETURN webos_invoice.refund_details(wanted);
+    END IF;
+    SELECT * INTO f FROM webos_invoice.refund_offer WHERE claim=wanted;
+    IF f.claim IS NULL OR f.actor=who OR (accept_value AND f.principal>webos_invoice.refund_available(c.allocation,c.id)) THEN
+        RAISE EXCEPTION 'Choose an available resolution signed by the other party' USING ERRCODE='WF409'; END IF;
+    INSERT INTO webos_invoice.refund_decision(claim,actor,accepted) VALUES(wanted,who,accept_value);
+    RETURN webos_invoice.refund_details(wanted);
+END $$;
+
+CREATE FUNCTION webos_invoice.refund_payment(p webos_invoice.refund_posting,c webos_invoice.refund_case,
+    a webos_invoice.cc_allocation,o webos_ledger.operations,terms_value text) RETURNS jsonb
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT jsonb_build_object('id','cc_refund_'||p.claim,'number','CC-REFUND-'||p.claim,
+        'date',(to_timestamp(o.finished_at) AT TIME ZONE 'UTC')::date,
+        'amount',trim_scale(-p.face_minor/100.0),'method','CodiCoin','note',terms_value,
+        'createdAt',floor(extract(epoch FROM p.posted_at)*1000)::bigint,
+        'ccSettlement',jsonb_build_object('reference',o.reference,'principal',o.amount::text,
+            'transferPrincipal',o.amount::text,'payerFee',o.transfer_fee::text,'payer',c.merchant,'recipient',c.customer,
+            'transferTime',o.finished_at,'refundCase',p.claim,'refundOf',(SELECT reference FROM webos_ledger.operations WHERE seq=a.operation)),
+        'receiptSnapshot',jsonb_strip_nulls(jsonb_build_object('currency',a.currency,'invoiceNumber',a.number,
+            'total',trim_scale(p.invoice_total/100.0),'paid',trim_scale(p.net_paid/100.0),
+            'balance',trim_scale((p.invoice_total-p.net_paid)/100.0),'issuer',p.issuer)))
+$$;
+
+CREATE OR REPLACE FUNCTION webos_invoice.check_cc_receipts() RETURNS trigger
+LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+DECLARE doc jsonb; receipt record; signed_case webos_invoice.refund_case;
+    posted webos_invoice.refund_posting; a webos_invoice.cc_allocation; o webos_ledger.operations; terms_value text;
+    expected_count integer; original_count integer:=0; refund_count integer:=0; expected_refunds integer;
+BEGIN
+    IF NEW.codec IS DISTINCT FROM 'invoicing/1-json-1' THEN RETURN NEW; END IF;
+    doc:=webos_invoice.read_native(NEW.subject,NEW.id,NEW.ordinal);
+    SELECT count(*) INTO expected_count FROM webos_invoice.cc_allocation
+        WHERE (owner_subject,item)=(NEW.subject,NEW.id);
+    SELECT count(*) INTO expected_refunds FROM webos_invoice.refund_posting p
+        JOIN webos_invoice.refund_case c ON c.id=p.claim JOIN webos_invoice.cc_allocation allocation ON allocation.id=c.allocation
+        WHERE (allocation.owner_subject,allocation.item)=(NEW.subject,NEW.id);
+    IF expected_count=0 AND expected_refunds=0 AND NOT jsonb_path_exists(doc,'$.backup.docs.*[*].payments[*].ccSettlement')
+        AND NOT jsonb_path_exists(doc,'$.backup.docs.*[*].trashedPayments[*].ccSettlement') THEN RETURN NEW; END IF;
+    IF EXISTS(SELECT FROM webos_invoice.documents(doc) d
+          CROSS JOIN LATERAL jsonb_array_elements(coalesce(d.body->'trashedPayments','[]')) p WHERE p ? 'ccSettlement') THEN
+        RAISE EXCEPTION 'Confirmed CodiCoin receipts cannot be moved to the trash' USING ERRCODE='WF409';
+    END IF;
+    FOR receipt IN SELECT d.body->>'id' AS invoice,coalesce(d.body->>'currency','USD') AS currency,
+        d.body->>'number' AS number,d.body->>'status' AS status,d.body->>'deletedAt' IS NULL AS available,p AS payment
+        FROM webos_invoice.documents(doc) d CROSS JOIN LATERAL jsonb_array_elements(d.body->'payments') p
+        WHERE p ? 'ccSettlement' LOOP
+        IF receipt.payment#>>'{ccSettlement,refundCase}' IS NOT NULL THEN
+            SELECT * INTO signed_case FROM webos_invoice.refund_case c
+                WHERE c.id::text=receipt.payment#>>'{ccSettlement,refundCase}';
+            SELECT * INTO posted FROM webos_invoice.refund_posting WHERE claim=signed_case.id;
+            SELECT * INTO a FROM webos_invoice.cc_allocation WHERE id=signed_case.allocation;
+            SELECT * INTO o FROM webos_ledger.operations WHERE seq=posted.operation;
+            SELECT terms INTO terms_value FROM webos_invoice.refund_offer WHERE claim=signed_case.id;
+            IF posted.claim IS NULL OR (a.invoice,a.currency,a.number,'sent'::text,true) IS DISTINCT FROM
+                (receipt.invoice,receipt.currency,receipt.number,receipt.status,receipt.available)
+                OR webos_invoice.refund_payment(posted,signed_case,a,o,terms_value) IS DISTINCT FROM receipt.payment
+                THEN RAISE EXCEPTION 'Preserve the confirmed CodiCoin refund with its issued invoice' USING ERRCODE='WF409'; END IF;
+            IF (a.owner_subject,a.item)=(NEW.subject,NEW.id) THEN refund_count:=refund_count+1; END IF;
+        ELSE
+            IF NOT EXISTS(SELECT FROM webos_invoice.cc_allocation allocation JOIN webos_ledger.operations movement
+                ON movement.seq=allocation.operation
+                WHERE 'cc_'||allocation.id::text=receipt.payment->>'id' AND allocation.invoice=receipt.invoice
+                  AND allocation.currency=receipt.currency AND allocation.number=receipt.number AND receipt.status='sent'
+                  AND receipt.available AND webos_invoice.cc_payment(allocation,movement)=receipt.payment) THEN
+                RAISE EXCEPTION 'Preserve the confirmed CodiCoin receipt with its issued invoice' USING ERRCODE='WF409'; END IF;
+            IF EXISTS(SELECT FROM webos_invoice.cc_allocation allocation WHERE 'cc_'||allocation.id::text=receipt.payment->>'id'
+                      AND (allocation.owner_subject,allocation.item)=(NEW.subject,NEW.id)) THEN original_count:=original_count+1; END IF;
+        END IF;
+    END LOOP;
+    IF (original_count,refund_count)<>(expected_count,expected_refunds) THEN
+        RAISE EXCEPTION 'Keep confirmed CodiCoin receipts in the original invoice book' USING ERRCODE='WF409';
+    END IF;
+    RETURN NEW;
+END $$;
+
+CREATE FUNCTION webos_invoice.refund_apply(wanted uuid,expected text,ref text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_invoice.refund_actor('replace'); c webos_invoice.refund_case; a webos_invoice.cc_allocation;
+    proposal webos_invoice.refund_offer; prior webos_invoice.refund_posting; f webos_files.current_app_project;
+    o webos_ledger.operations; original webos_ledger.operations; decision webos_invoice.refund_decision;
+    doc jsonb; invoice record; saved record; used bigint; reduced bigint; cents bigint; paid bigint; total bigint;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    c:=webos_invoice.refund_access(wanted,who,'merchant');
+    SELECT * INTO STRICT a FROM webos_invoice.cc_allocation WHERE id=c.allocation;
+    IF who<>a.owner_subject THEN RAISE EXCEPTION 'Apply the refund in the original issuer’s saved invoice book' USING ERRCODE='42501'; END IF;
+    PERFORM webos_files.require_app_project('invoicing/1-json-1','replace');
+    SELECT * INTO prior FROM webos_invoice.refund_posting WHERE claim=wanted;
+    IF FOUND THEN
+        IF ref IS DISTINCT FROM (SELECT reference FROM webos_ledger.operations WHERE seq=prior.operation) THEN
+            RAISE EXCEPTION 'Keep the exact confirmed refund receipt' USING ERRCODE='WF409'; END IF;
+        RETURN webos_invoice.refund_details(wanted);
+    END IF;
+    SELECT * INTO original FROM webos_ledger.operations WHERE seq=a.operation;
+    SELECT * INTO proposal FROM webos_invoice.refund_offer WHERE claim=wanted;
+    SELECT * INTO decision FROM webos_invoice.refund_decision WHERE claim=wanted;
+    SELECT x.* INTO o FROM webos_ledger.operations x WHERE (x.reference,x.kind,x.status,x.subject,x.amount)=
+        (ref,'transfer','posted',c.merchant,proposal.principal);
+    IF decision.accepted IS DISTINCT FROM true OR o.seq IS NULL OR o.seq<=original.seq OR
+       webos_ledger.receipt(o)->>'recipient' IS DISTINCT FROM c.customer OR to_timestamp(o.finished_at+1)<=decision.decided_at OR
+       (starts_with(c.merchant,'party:') AND NOT EXISTS(SELECT FROM webos_business.transfer_signature s
+           WHERE s.operation=o.seq AND s.purpose='Refund case '||wanted)) OR
+       EXISTS(SELECT FROM webos_ledger.operations x WHERE x.related IN (ref,original.reference)
+           AND (x.kind,x.status)=('reversal','posted')) OR
+       EXISTS(SELECT FROM webos_invoice.cc_allocation x WHERE x.operation=o.seq) OR
+       EXISTS(SELECT FROM webos_invoice.refund_posting x WHERE x.operation=o.seq) THEN
+        RAISE EXCEPTION 'Use the new cleared merchant transfer to the original customer for the signed refund' USING ERRCODE='WF409';
+    END IF;
+    f:=webos_accounting.tender_source(who,CASE WHEN starts_with(c.merchant,'party:') THEN substr(c.merchant,7)::uuid END,
+        a.item,expected,'invoicing/1-json-1');
+    doc:=webos_invoice.read_native(f.subject,f.id,f.ordinal);
+    SELECT * INTO invoice FROM webos_invoice.documents(doc) WHERE body->>'id'=a.invoice;
+    IF NOT FOUND OR invoice.body->>'status'<>'sent' OR invoice.body->>'deletedAt' IS NOT NULL THEN
+        RAISE EXCEPTION 'Reopen the original issued invoice' USING ERRCODE='WF409'; END IF;
+    SELECT coalesce(sum(r.amount),0),coalesce(sum(r.face_minor),0) INTO used,reduced FROM (
+        SELECT x.amount,p.face_minor FROM webos_invoice.refund_posting p JOIN webos_invoice.refund_case q ON q.id=p.claim
+        JOIN webos_ledger.operations x ON x.seq=p.operation WHERE q.allocation=a.id) r;
+    IF used+o.amount>a.principal THEN RAISE EXCEPTION 'The refund exceeds the original paid principal' USING ERRCODE='WF409'; END IF;
+    cents:=round((used+o.amount)::numeric*a.face_minor/a.principal)::bigint-reduced;
+    SELECT coalesce(sum(webos_invoice.minor_units(p->'amount',a.currency)),0) INTO paid FROM jsonb_array_elements(invoice.body->'payments') p;
+    SELECT amount.total INTO total FROM webos_invoice.amounts(invoice.body) amount;
+    IF cents<=0 OR paid<cents THEN RAISE EXCEPTION 'The refund does not match the remaining paid invoice value' USING ERRCODE='WF409'; END IF;
+    INSERT INTO webos_invoice.refund_posting(claim,operation,posted_by,applied_from,face_minor,invoice_total,net_paid,issuer)
+        VALUES(wanted,o.seq,who,webos_exchange.reference(f.subject,f.id,f.ordinal),cents,total,paid-cents,invoice.body->'issuer')
+        RETURNING * INTO prior;
+    doc:=jsonb_set(doc,ARRAY['backup','docs',invoice.year,(invoice.slot-1)::text,'payments'],
+        (invoice.body->'payments')||jsonb_build_array(webos_invoice.refund_payment(prior,c,a,o,proposal.terms)));
+    SELECT * INTO STRICT saved FROM webos_invoice.save_project(f.id,f.title,expected,convert_to(doc::text,'UTF8'));
+    UPDATE webos_invoice.refund_posting SET edition=webos_exchange.reference(f.subject,f.id,split_part(saved.revision,'.',2)::bigint)
+        WHERE claim=wanted;
+    RETURN webos_invoice.refund_details(wanted);
+END $$;
+
+CREATE FUNCTION webos_invoice.refund_journal(wanted uuid,side_value text,project_id uuid,expected text,book_id text,entry_number text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_invoice.refund_actor('replace'); c webos_invoice.refund_case; a webos_invoice.cc_allocation;
+    paid webos_invoice.refund_posting; o webos_ledger.operations; current_file webos_files.current_app_project;
+    b webos_accounting.book; prior webos_invoice.refund_book; initial webos_accounting.record;
+    refund_day date; closed date; posting_code text:='CC refund '||wanted; party_subject text; team uuid;
+    accepted bigint; expected_ar bigint; expected_clear bigint; counter_kind text; ledger_lines jsonb;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    IF side_value NOT IN ('merchant','customer') THEN RAISE EXCEPTION 'Choose a party' USING ERRCODE='22023'; END IF;
+    c:=webos_invoice.refund_access(wanted,who,side_value);
+    PERFORM webos_files.require_app_project('accounting/1-json-1','replace');
+    SELECT * INTO prior FROM webos_invoice.refund_book WHERE (claim,party)=(wanted,side_value);
+    IF FOUND THEN
+        IF (prior.actor,prior.book,prior.original_entry,(SELECT token FROM webos_exchange.revision_info WHERE revision=prior.original))
+            IS DISTINCT FROM (who,book_id,entry_number,expected) THEN
+            RAISE EXCEPTION 'Keep the exact closed book and its original payment journal' USING ERRCODE='WF409'; END IF;
+        RETURN webos_invoice.refund_details(wanted);
+    END IF;
+    SELECT * INTO paid FROM webos_invoice.refund_posting WHERE claim=wanted;
+    IF paid.edition IS NULL THEN RAISE EXCEPTION 'Apply the cleared refund to its original invoice first' USING ERRCODE='WF409'; END IF;
+    SELECT * INTO a FROM webos_invoice.cc_allocation WHERE id=c.allocation;
+    SELECT * INTO o FROM webos_ledger.operations WHERE seq=paid.operation;
+    refund_day:=(to_timestamp(o.finished_at) AT TIME ZONE 'UTC')::date;
+    party_subject:=CASE WHEN side_value='merchant' THEN c.merchant ELSE c.customer END;
+    IF starts_with(party_subject,'party:') THEN team:=substr(party_subject,7)::uuid; END IF;
+    current_file:=webos_accounting.tender_source(who,team,project_id,expected,'accounting/1-json-1');
+    SELECT * INTO b FROM webos_accounting.tender_books(current_file,a.currency) x WHERE x.local_id=book_id;
+    closed:=webos_accounting.forecast_day(b.backup_header#>>'{settings,closeDate}');
+    IF b.book IS NULL OR closed IS NULL OR refund_day<=closed THEN
+        RAISE EXCEPTION 'Use the original book with the payment period closed and the refund date open' USING ERRCODE='WF409'; END IF;
+    SELECT r.* INTO STRICT initial FROM webos_accounting.record r
+        JOIN webos_ledger.operations incoming ON incoming.seq=a.operation AND strpos(r.fields->>'memo',incoming.reference)>0
+        WHERE (r.book,r.collection,r.fields->>'type',r.fields->>'num')=(b.book,'txns','journal',entry_number)
+          AND webos_accounting.forecast_day(r.fields->>'date')<=closed
+          AND r.fields->>'deletedAt' IS NULL AND r.fields->'voided' IS DISTINCT FROM 'true'::jsonb;
+    counter_kind:=CASE WHEN side_value='merchant' THEN 'ar' ELSE 'ap' END;
+    expected_ar:=CASE WHEN side_value='merchant' THEN -a.face_minor ELSE a.face_minor END;
+    expected_clear:=-expected_ar;
+    SELECT jsonb_agg(webos_accounting.tender_line(n.account,
+        CASE WHEN coalesce(n.debit,0)>coalesce(n.credit,0) THEN -paid.face_minor ELSE paid.face_minor END,
+        'Against '||entry_number) ORDER BY n.position)
+      INTO ledger_lines
+      FROM webos_accounting.journal_line n JOIN webos_accounting.record r
+        ON (r.book,r.collection,r.id)=(n.book,'accounts',n.account)
+      WHERE (n.book,n.txn)=(b.book,initial.id) AND (
+        (r.fields->>'type'=counter_kind AND coalesce(n.debit,0)-coalesce(n.credit,0)=expected_ar)
+        OR (r.fields->>'type'='otherCurrentAsset' AND coalesce(n.debit,0)-coalesce(n.credit,0)=expected_clear));
+    IF coalesce(jsonb_array_length(ledger_lines),0)<>2 OR
+       (SELECT count(*) FROM webos_accounting.journal_line n WHERE (n.book,n.txn)=(b.book,initial.id)
+            AND coalesce(n.debit,0)<>coalesce(n.credit,0))<>2 THEN
+        RAISE EXCEPTION 'Use the original receivable or payable entry against the matched consideration account' USING ERRCODE='WF409'; END IF;
+    IF team IS NOT NULL THEN PERFORM webos_accounting.bind_app_book(team,current_file.id,expected); END IF;
+    accepted:=webos_accounting.tender_write(current_file,b,jsonb_build_object(
+        'id','signed-refund-'||wanted||'-'||side_value,'type','journal','num',posting_code,'date',refund_day,
+        'memo','Original '||entry_number||' · Invoice '||a.number||' · '||o.reference||' · Refund case '||wanted||
+               ' · Sending fee '||o.transfer_fee||' CC in Ledger','correctionOf',initial.id,'lines',ledger_lines),who);
+    INSERT INTO webos_invoice.refund_book VALUES(wanted,side_value,who,webos_exchange.reference(who,current_file.id,current_file.ordinal),
+        book_id,entry_number,accepted,posting_code);
+    RETURN webos_invoice.refund_details(wanted);
+EXCEPTION WHEN no_data_found OR too_many_rows THEN
+    RAISE EXCEPTION 'Use the exact original journal that cites the cleared payment' USING ERRCODE='WF409';
+END $$;
+
+CREATE FUNCTION webos_invoice.refund_correction(reference text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_invoice.refund_actor('read'); original webos_ledger.operations; reversal webos_ledger.operations;
+    beneficiary text;
+BEGIN
+    SELECT * INTO original FROM webos_ledger.operations o
+       WHERE (o.reference,o.kind,o.status)=(refund_correction.reference,'hold','posted');
+    IF NOT FOUND THEN RAISE EXCEPTION 'Settled charge unavailable to this account' USING ERRCODE='42501'; END IF;
+    SELECT s.beneficiary INTO beneficiary FROM webos_business.sponsored_charge c
+       JOIN webos_business.service_sponsorship s ON s.id=c.sponsorship WHERE c.reference=original.reference;
+    beneficiary:=coalesce(beneficiary,original.subject);
+    IF NOT (webos_invoice.refund_rep(original.subject,who) OR webos_invoice.refund_rep(beneficiary,who)
+          OR EXISTS(SELECT FROM webos_ledger.treasury WHERE operator=who)) THEN
+        RAISE EXCEPTION 'Settled charge unavailable to this account' USING ERRCODE='42501'; END IF;
+    SELECT * INTO reversal FROM webos_ledger.operations o
+       WHERE (o.related,o.kind,o.status)=(original.reference,'reversal','posted');
+    RETURN jsonb_build_object('original',webos_ledger.receipt(original),
+       'originalFee',original.transfer_fee::text,'payer',webos_business.wallet_name(original.subject),
+       'beneficiary',webos_business.wallet_name(beneficiary),
+       'correction',CASE WHEN reversal.seq IS NOT NULL THEN webos_ledger.receipt(reversal) END,
+       'funding',(SELECT coalesce(jsonb_agg(jsonb_build_object('source',m.source,'bucket',w.bucket,'paid',m.amount::text,
+                   'restored',coalesce((SELECT sum(x.amount) FROM webos_ledger.movements x
+                       WHERE (x.operation,x.source,x.destination)=(reversal.seq,'treasury',m.source)),0)::text)
+                   ORDER BY m.source),'[]')
+            FROM webos_ledger.movements m JOIN webos_ledger.wallet w ON w.id=m.source
+            WHERE (m.operation,m.destination)=(original.seq,'treasury')));
+END $$;
+
+CREATE FUNCTION webos_invoice.refund_keep_journal() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+BEGIN
+    IF EXISTS(SELECT FROM webos_invoice.refund_book p
+        JOIN webos_exchange.file_revision r ON r.revision=p.edition
+        JOIN webos_accounting.snapshot recorded ON (recorded.owner_subject,recorded.item,recorded.ordinal)=(r.owner_subject,r.item,r.ordinal)
+        JOIN webos_accounting.book b ON (b.snapshot,b.local_id)=(recorded.snapshot,p.book)
+        JOIN webos_accounting.record saved ON (saved.book,saved.collection,saved.id)=
+            (b.book,'txns','signed-refund-'||p.claim||'-'||p.party)
+        LEFT JOIN webos_accounting.snapshot fresh ON (fresh.owner_subject,fresh.item,fresh.ordinal)=(NEW.subject,NEW.id,NEW.ordinal)
+        LEFT JOIN webos_accounting.book next ON (next.snapshot,next.local_id)=(fresh.snapshot,p.book)
+        WHERE (r.owner_subject,r.item)=(NEW.subject,NEW.id) AND NOT coalesce(webos_accounting.owner_packet_matches(next.book,
+            (saved.fields-ARRAY['attachments','createdAt','updatedAt'])||jsonb_build_object('id',saved.id,'lines',
+              (SELECT jsonb_agg(n.fields||jsonb_build_object('accountId',n.account,'debit',n.debit,'credit',n.credit)
+                     ORDER BY n.position) FROM webos_accounting.journal_line n WHERE (n.book,n.txn)=(b.book,saved.id)))),false))
+    THEN RAISE EXCEPTION 'Keep the signed refund correction in its original Accounting book' USING ERRCODE='WF409'; END IF;
+    RETURN NEW;
+END $$;
+CREATE TRIGGER preserve_signed_refund_journal AFTER INSERT ON webos_files.revision
+FOR EACH ROW WHEN (NEW.codec='accounting/1-json-1') EXECUTE FUNCTION webos_invoice.refund_keep_journal();
+
+CREATE FUNCTION webos_invoice.refund_guard_collection() RETURNS trigger
+LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+BEGIN
+    IF EXISTS(SELECT FROM webos_invoice.refund_posting p WHERE p.operation=NEW.operation) THEN
+        RAISE EXCEPTION 'A confirmed refund transfer cannot be applied as a collection' USING ERRCODE='WF409'; END IF;
+    RETURN NEW;
+END $$;
+CREATE TRIGGER keep_refunds_separate_from_collections BEFORE INSERT ON webos_invoice.cc_allocation
+FOR EACH ROW EXECUTE FUNCTION webos_invoice.refund_guard_collection();
+
+DO $$
+DECLARE f regprocedure;
+BEGIN
+    FOR f IN SELECT p.oid::regprocedure FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
+       WHERE n.nspname='webos_invoice' AND starts_with(p.proname,'refund_') LOOP
+        EXECUTE format('REVOKE ALL ON FUNCTION %s FROM PUBLIC',f);
+    END LOOP;
+END $$;
+GRANT EXECUTE ON FUNCTION webos_invoice.refund_list(),webos_invoice.refund_details(uuid),webos_invoice.refund_choices(text),
+    webos_invoice.refund_correction(text),
+    webos_invoice.refund_file(uuid,uuid,text,text),webos_invoice.refund_propose(uuid,bigint,text),
+    webos_invoice.refund_decide(uuid,boolean),webos_invoice.refund_apply(uuid,text,text),
+    webos_invoice.refund_journal(uuid,text,uuid,text,text,text) TO webos_live_files;
+
+COMMIT;

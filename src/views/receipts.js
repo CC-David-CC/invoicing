@@ -26,7 +26,7 @@ export function openReceiptModal(payment, doc) {
   });
 
   const modal = openModal({
-    title: `${payment.ccSettlement ? 'CodiCoin settlement' : isRefund(payment) ? 'Refund receipt' : 'Receipt'} ${payment.number}`,
+    title: `${isRefund(payment) ? 'Refund receipt' : payment.ccSettlement ? 'CodiCoin settlement' : 'Receipt'} ${payment.number}`,
     wide: true,
     content: el('div', {},
       paper,

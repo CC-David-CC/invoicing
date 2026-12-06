@@ -138,6 +138,16 @@ export function validCcSettlement(value) {
     && [value.payer, value.recipient].every(actor => typeof actor === 'string' && /^(?:user|party):[a-f0-9-]{36}$/.test(actor));
 }
 
+export function validCcPayment(payment) {
+  const cc = payment?.ccSettlement;
+  const amount = Number(payment?.amount);
+  if (!validCcSettlement(cc) || !validReceiptSnapshot(payment.receiptSnapshot) || !Number.isFinite(amount)) return false;
+  if (cc.refundCase === undefined && cc.refundOf === undefined) return amount > 0;
+  return amount < 0 && cc.principal === cc.transferPrincipal
+    && typeof cc.refundCase === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(cc.refundCase)
+    && typeof cc.refundOf === 'string' && /^transfer:[a-f0-9]{64}$/.test(cc.refundOf) && cc.refundOf !== cc.reference;
+}
+
 /**
  * The named taxes a document carries: `doc.taxes` is [{ label, rate }],
  * each applying to every taxable line. Migration is read-time only — an

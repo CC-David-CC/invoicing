@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { paymentRows } from '../src/lib/acct-csv.js';
 import { docStatus } from '../src/lib/doc.js';
-import { docTotals, refundableTotal, validCcSettlement } from '../src/lib/money.js';
+import { docTotals, refundableTotal, validCcPayment, validCcSettlement } from '../src/lib/money.js';
 import { docSpec, receiptSpec } from '../src/lib/pdf-spec.js';
 import { reportFor } from '../src/lib/reports.js';
 import { paperHTML } from '../src/ui/paper.js';
@@ -46,5 +46,28 @@ describe('CodiCoin settlements', () => {
     expect(spec.amount.sub.join(' ')).toContain(reference);
     expect(spec.amount.sub.join(' ')).toContain('10,000 CC');
     expect(spec.totals.find(t => t.label === 'Applied to invoice').value).toContain('80.00');
+  });
+
+  it('reopens a signed refund with both references and keeps it out of cash posting', () => {
+    const refund = {
+      ...receipt, id: 'signed-refund', number: 'CC-REFUND-1', amount: -10,
+      ccSettlement: {
+        ...receipt.ccSettlement, reference: 'transfer:' + 'b'.repeat(64), principal: '500', transferPrincipal: '500',
+        refundCase: 'ba5fa80c-d5ac-49c4-9400-507c3eb7322a', refundOf: reference,
+      },
+      receiptSnapshot: { ...receipt.receiptSnapshot, paid: 70, balance: 10 },
+    };
+    const updated = { ...invoice, payments: [receipt, refund] };
+    expect(validCcPayment(receipt)).toBe(true);
+    expect(validCcPayment({ ...receipt, amount: -10 })).toBe(false);
+    expect(validCcPayment(refund)).toBe(true);
+    expect(validCcPayment({ ...refund, amount: 10 })).toBe(false);
+    expect(validCcPayment({ ...refund, ccSettlement: { ...refund.ccSettlement, refundOf: undefined } })).toBe(false);
+    expect(docTotals(updated)).toMatchObject({ paid: 70, ccApplied: 70, balance: 10 });
+    expect(paymentRows([updated], [])).toEqual([]);
+    const spec = receiptSpec(refund, updated, null, settings);
+    expect(spec.kind).toBe('Refund receipt');
+    expect(spec.amount.sub.join(' ')).toContain(reference);
+    expect(spec.amount.sub.join(' ')).toContain(refund.ccSettlement.reference);
   });
 });

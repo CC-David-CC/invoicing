@@ -48,6 +48,19 @@ ROYALTY_FIELDS = {
 }
 ROYALTY_READS = {'royalty-list', 'royalty-details', 'royalty-grant-options', 'royalty-original', 'royalty-sources'}
 ROYALTY_TEXT = {'contract':128, 'document':128, 'site':120, 'unit':24, 'file':300, 'note':600}
+REFUND_FIELDS = {
+    'refund-list': (),
+    'refund-details': ('id',),
+    'refund-choices': ('reference',),
+    'refund-file': ('id', 'allocation', 'title', 'reason'),
+    'refund-propose': ('id', 'principal', 'terms'),
+    'refund-decide': ('id', 'accepted'),
+    'refund-apply': ('id', 'revision', 'reference'),
+    'refund-journal': ('id', 'party', 'project', 'revision', 'book', 'entry'),
+    'refund-correction': ('reference',),
+}
+REFUND_READS = {'refund-list', 'refund-details', 'refund-choices', 'refund-correction'}
+REFUND_TEXT = {'title':120, 'reason':2000, 'terms':600, 'book':160, 'entry':160}
 
 
 def identifier(value):
@@ -256,12 +269,64 @@ def cc_settlement(store, principal, request):
     return {'acceptedRevision': accepted}
 
 
+def refund_value(request, field):
+    value = request[field]
+    if field in ('id', 'allocation', 'project'):
+        return UUID(identifier(value))
+    if field == 'reference':
+        pattern = r'[A-Za-z0-9:/._-]{1,180}' if request['operation']=='refund-correction' else r'transfer:[a-f0-9]{64}'
+        if not isinstance(value, str) or not re.fullmatch(pattern, value):
+            raise Denied('Paste the exact Ledger reference')
+    elif field == 'revision':
+        if 'project' in request:
+            project_revision(identifier(request['project']), value)
+        elif not isinstance(value, str) or not re.fullmatch(r'[a-f0-9-]{36}\.[1-9][0-9]{0,18}', value):
+            raise Denied('Reopen the accepted invoice book')
+    elif field == 'principal':
+        if not isinstance(value, str) or not re.fullmatch(r'[1-9][0-9]{0,18}', value) or int(value)>9000000000000000000:
+            raise Denied('Enter the whole CC refund principal')
+        return int(value)
+    elif field == 'accepted':
+        if type(value) is not bool:
+            raise Denied('Choose a resolution decision')
+    elif field == 'party':
+        if value not in ('merchant', 'customer'):
+            raise Denied('Choose the party keeping this book')
+    elif not isinstance(value, str) or not 1 <= len(value) <= REFUND_TEXT[field] or value != value.strip():
+        raise Denied('Enter the refund case terms and source references')
+    return value
+
+
+def refund_request(store, principal, request):
+    operation = request['operation']
+    fields = REFUND_FIELDS[operation]
+    exact(request, ('resource', 'operation', *fields))
+    values = tuple(refund_value(request, field) for field in fields)
+    transaction = store.tree if operation in REFUND_READS else store.mutation
+    command = operation.replace('-', '_')
+    args = ','.join('%s' for _ in fields)
+    with transaction(principal) as db:
+        try:
+            data, = db.execute(f'SELECT webos_invoice.{command}({args})', values).fetchone()
+        except psycopg.Error as error:
+            public = {'42501': web.HTTPForbidden, '22023': web.HTTPBadRequest, 'WF409': web.HTTPConflict,
+                      'WF404': web.HTTPNotFound}.get(error.sqlstate)
+            if public is None:
+                raise
+            raise public(text=error.diag.message_primary) from error
+    if operation in ('refund-apply','refund-journal'):
+        notify(store, principal)
+    return data
+
+
 def dispatch(store, principal, request):
     if principal.kind != 'registered' or request.get('resource') != 'invoicing':
         raise Denied('Sign in for managed invoice books')
     operation = request.get('operation')
     if not isinstance(operation, str):
         raise Denied('Expected an Invoicing command')
+    if operation in REFUND_FIELDS:
+        return refund_request(store, principal, request)
     if operation in ASSESSMENT_FIELDS or operation in ROYALTY_FIELDS or operation in ('cc-status', 'cc-apply'):
         if operation in ASSESSMENT_FIELDS:
             handler = assessment_request
